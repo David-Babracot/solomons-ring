@@ -4,6 +4,8 @@ Read the English replies of Claude Code in your own language, inside [Orca](http
 
 An Orca plugin for Windows. License: MIT.
 
+Japanese: [README.ja.md](README.ja.md)
+
 ## How it works
 
 - **The relay** sits between Orca and Claude Code. Orca starts it instead of `claude`. It asks Claude to reply in English, sends each finished reply to the translation service, and shows the translation with the English original folded below it. Question cards (AskUserQuestion) are translated too; your answer goes back to Claude in English.
