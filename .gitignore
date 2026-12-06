@@ -1,0 +1,13 @@
+relay/target/
+relay/bin/
+relay/run/
+# A relay built on this PC (relay/dist.py) keeps paths of this PC: never committed. Releases
+# carry the relay built by GitHub Actions in relay/dist/win32-x64/.
+relay/dist-local/
+__pycache__/
+# Local state of the core and the relay, if a test or a run ever puts it here.
+*.log
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+core.token

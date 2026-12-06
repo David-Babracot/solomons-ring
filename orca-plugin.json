@@ -1,0 +1,71 @@
+{
+  "manifestVersion": 2,
+  "id": "solomons-ring",
+  "name": "Solomon's Ring",
+  "version": "0.5.0",
+  "description": "Read the English replies of coding agents in your own language, translated on your PC.",
+  "engines": {
+    "orca": ">=1.4.290"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "plugin/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "setup",
+        "title": "Solomon's Ring",
+        "icon": "globe",
+        "entry": "plugin/panel/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "Solomon's Ring",
+        "icon": "globe",
+        "tooltip": "Solomon's Ring: starting",
+        "command": "solomons-ring.openSidebar"
+      }
+    ],
+    "commands": [
+      {
+        "id": "solomons-ring.openSidebar",
+        "title": "Solomon's Ring: Open the right sidebar (setup panel)",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "solomons-ring.togglePause",
+        "title": "Solomon's Ring: Pause or resume the translation"
+      },
+      {
+        "id": "solomons-ring.toggleFold",
+        "title": "Solomon's Ring: Show or hide the English original"
+      },
+      {
+        "id": "solomons-ring.diagnostics",
+        "title": "Solomon's Ring: Copy diagnostics (no conversation text)"
+      },
+      {
+        "id": "solomons-ring.restartCore",
+        "title": "Solomon's Ring: Restart the translation service"
+      },
+      {
+        "id": "solomons-ring.clearCache",
+        "title": "Solomon's Ring: Clear the stored translations"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "solomons-ring",
+        "url": "http://127.0.0.1:8790/mcp"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}

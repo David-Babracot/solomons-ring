@@ -1,0 +1,45 @@
+# Every push and pull request: the privacy check, all tests, and (once the repository is public)
+# the proof that the committed relay was built by the relay-build workflow of this repository.
+name: ci
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Privacy check of every file
+        run: python -X utf8 tools/privacy_check.py
+
+      - name: Tests of the privacy check
+        run: python -X utf8 tools/test_privacy_check.py
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Tests of the core and the plugin
+        run: node --disable-warning=ExperimentalWarning --test "core/test/*.test.ts" "plugin/test/*.test.ts"
+
+      - name: Build the relay
+        run: cargo build --release --locked --manifest-path relay/Cargo.toml
+
+      - name: Tests of the relay
+        run: python -X utf8 relay/tests/test_relay.py
+
+      - name: The committed relay comes from this repository's relay-build workflow
+        if: ${{ !github.event.repository.private && hashFiles('relay/dist/win32-x64/solomons-ring-relay.exe') != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh attestation verify relay/dist/win32-x64/solomons-ring-relay.exe --repo ${{ github.repository }}

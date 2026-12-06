@@ -1,0 +1,9 @@
+{
+  "name": "solomons-ring-plugin-worker",
+  "private": true,
+  "description": "The Orca plugin worker of Solomon's Ring: it owns the core service.",
+  "type": "module",
+  "scripts": {
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  }
+}

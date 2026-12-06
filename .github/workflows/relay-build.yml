@@ -1,0 +1,60 @@
+# Builds the relay that releases carry (relay/dist/win32-x64/solomons-ring-relay.exe), started by
+# hand. A program built on a PC keeps paths of that PC, so the published relay is always built
+# here. The build is attested (GitHub's build provenance), so anyone can check that a file came
+# from this workflow and this commit:
+#   gh attestation verify relay/dist/win32-x64/solomons-ring-relay.exe --repo <owner>/<repo>
+# The maintainer downloads the artifact, checks it, and commits it (docs/DEVELOPMENT.md).
+name: relay-build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Build
+        shell: pwsh
+        run: |
+          # Paths of the build machine become short neutral names in the program.
+          $env:RUSTFLAGS = "--remap-path-prefix=${env:GITHUB_WORKSPACE}=src --remap-path-prefix=${env:USERPROFILE}=home"
+          cargo build --release --locked --manifest-path relay/Cargo.toml
+
+      - name: Tests of the relay
+        run: python -X utf8 relay/tests/test_relay.py
+
+      - name: Stage the program and its SHA-256
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out/win32-x64 | Out-Null
+          Copy-Item relay/target/release/solomons-ring-relay.exe out/win32-x64/
+          $hash = (Get-FileHash out/win32-x64/solomons-ring-relay.exe -Algorithm SHA256).Hash.ToLower()
+          "$hash  solomons-ring-relay.exe" | Set-Content -Encoding ascii out/win32-x64/solomons-ring-relay.exe.sha256
+          "SHA-256 of the relay: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+
+      - name: Privacy check of the program
+        run: python -X utf8 tools/privacy_check.py --files out/win32-x64/solomons-ring-relay.exe
+
+      - name: Attest the build
+        # Attestations need a public repository on GitHub's free plan.
+        if: ${{ !github.event.repository.private }}
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: out/win32-x64/solomons-ring-relay.exe
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: relay-win32-x64
+          path: out/
+          if-no-files-found: error

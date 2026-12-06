@@ -1,0 +1,69 @@
+# Common dictionary of Solomon's Ring. One entry per line: English = Japanese  # note
+# An entry whose two sides are equal keeps the name unchanged.
+# A project dictionary in <project>/.solomons-ring/glossary.txt wins over this file.
+# Add an entry only after a real mistranslation or a real inconsistency (HANDOVER.md 8.5).
+# Start (2026-12-03): the entries of reference/translate_answer.py and translate_answer2.py
+# that are not specific to one report.
+
+# Names kept unchanged
+Claude Code = Claude Code
+Claude = Claude
+Orca = Orca
+Orca Mobile = Orca Mobile
+PLaMo = PLaMo
+Argus = Argus
+Antigravity = Antigravity
+Codex = Codex
+Node = Node
+llama-server = llama-server
+llama.cpp = llama.cpp
+RTX 3090 = RTX 3090
+GPU = GPU
+API = API
+URL = URL
+PC = PC
+FAQ = FAQ
+MCP = MCP
+JSON = JSON
+Markdown = Markdown
+mod = mod
+Remote Control = Remote Control
+Solomon's Ring = Solomon's Ring
+natural-japanese = natural-japanese
+yomiyasu = yomiyasu
+plamo-ja-mod = plamo-ja-mod
+
+# Terms
+hook = フック
+glossary = 用語集
+mistranslation = 誤訳
+sidebar = サイドバー
+status bar = ステータスバー
+code block = コードブロック
+system prompt = システムプロンプト
+session = セッション
+token = トークン
+permission prompt = 許可の確認
+agent = エージェント
+plugin = プラグイン
+type definitions = 型定義
+inline code = インラインコード
+slash command = スラッシュコマンド
+worker = ワーカー
+MCP server = MCPサーバー
+slot = スロット
+workspace = ワークスペース
+terms of use = 利用規約
+terms of service = 利用規約
+sandbox = サンドボックス
+cache = キャッシュ
+license = ライセンス
+worktree = ワークツリー
+repository = リポジトリ
+commit = コミット
+pull request = プルリクエスト
+branch = ブランチ
+terminal = ターミナル
+reply = 返答
+relay = 中継プログラム  # 2026-12-03: the name used in PLAN.ja.md
+core service = コアサービス  # 2026-12-03: the name used in PLAN.ja.md

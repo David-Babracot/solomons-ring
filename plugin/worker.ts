@@ -1,0 +1,522 @@
+// The plugin worker (PLAN-plugin.md steps 2 to 4). Orca starts it when the plugin is enabled and
+// keeps it running, because the plugin has a status bar item. It owns the core service through
+// CoreManager, copies the relay to its stable path, shows the state in the status bar, answers the
+// setup panel (`sr.*` requests, types in `protocol.ts`), and offers the commands of the manifest.
+//
+// The API key of a cloud translator stays in Orca's encrypted secrets (`secrets:own`, OS key
+// store) under the name `apiKey`; the worker gives it to the core only in the core's environment,
+// in the variable that the core's settings name (`backend.apiKeyEnv`). It is never written to disk.
+// Since the review after step 4 the key belongs to one server: `apiKeyOrigin` (also a secret) holds
+// the origin of the server it was entered for, and the core gets the key only while the settings
+// name that server.
+
+import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { OrcaWorkerApi } from 'orca/worker';
+import { loadConfig, originOf, TOKEN_FILE } from '../core/src/config.ts';
+import { knownLanguages } from '../core/src/languages/index.ts';
+import { VERSION } from '../core/src/version.ts';
+import { CoreManager, statusOf, type Health } from './core-manager.ts';
+import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, type Strings } from './i18n.ts';
+import type { PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
+import { installRelay, RELAY_CFG, RELAY_EXE, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
+import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
+import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
+import { withWindowsDefaults } from './windows-env.ts';
+
+const SERVER = fileURLToPath(new URL('../core/src/server.ts', import.meta.url));
+const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
+/**
+ * The relay that this plugin carries (Windows x64 for now): a release has the one built by GitHub
+ * Actions in `relay/dist/`; a development folder may have one built on this PC in the ignored
+ * `relay/dist-local/` (`relay/dist.py`), which then wins.
+ */
+const RELAY_LOCAL = join(PLUGIN_ROOT, 'relay', 'dist-local', 'win32-x64', RELAY_EXE);
+const RELAY_SOURCE = existsSync(RELAY_LOCAL) ? RELAY_LOCAL : join(PLUGIN_ROOT, 'relay', 'dist', 'win32-x64', RELAY_EXE);
+const CHECK_MS = 30_000;
+
+let timer: NodeJS.Timeout | undefined;
+
+const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
+const sameFile = (a: string, b: string) => a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
+
+/** The language code for Orca's UI language: the exact tag if the core knows it, else its language part. */
+function languageOf(locale: string): string {
+  const tag = safeLocale(locale).toLowerCase().replace(/_/g, '-');
+  const known = new Set(knownLanguages().map((l) => l.code));
+  return known.has(tag) ? tag : tag.split('-')[0];
+}
+
+/** Runs jobs one after the other (saving, the API key and restarts change the same core). */
+function serializer() {
+  let chain: Promise<unknown> = Promise.resolve();
+  return <T>(job: () => Promise<T>): Promise<T> => {
+    const p = chain.then(job, job);
+    chain = p.catch(() => {});
+    return p;
+  };
+}
+
+function pluginVersion(): string {
+  try {
+    return String(JSON.parse(readFileSync(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8')).version ?? '?');
+  } catch {
+    return '?';
+  }
+}
+
+export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  let cfg = loadConfig(process.env);
+  const base = () => `http://127.0.0.1:${cfg.port}`;
+  const PLUGIN_VERSION = pluginVersion();
+  let apiKey: string | null = null;
+  let apiKeyOrigin: string | null = null;
+  const readKey = async () => {
+    try {
+      apiKey = await orca.secrets.get('apiKey');
+      apiKeyOrigin = apiKey ? await orca.secrets.get('apiKeyOrigin') : null;
+    } catch {
+      // Keep the key we have.
+    }
+  };
+  await readKey();
+  /** The key for the server of the current settings; none for another server. */
+  const keyForCore = () =>
+    apiKey && apiKeyOrigin && cfg.backend.type === 'openai-compatible' && originOf(cfg.backend.baseUrl) === apiKeyOrigin ? apiKey : null;
+  const serial = serializer();
+
+  // Texts in Orca's UI language: the panel reports the locale; until then the last one known.
+  let strings: Strings = (await loadStrings({ pluginRoot: PLUGIN_ROOT, dataDir: cfg.dataDir, locale: readPluginState(cfg.dataDir).locale })).strings;
+  const t = (key: string, vars?: Record<string, string | number>) => format(strings[key] ?? key, vars);
+
+  const readToken = () => {
+    try {
+      return readFileSync(join(cfg.dataDir, TOKEN_FILE), 'utf8').trim();
+    } catch {
+      // No token file: the core answers 401 (or serves it with auth: transition).
+      return '';
+    }
+  };
+
+  /** The core's health; with the token, so it holds the details (core 0.13). */
+  const health = async (): Promise<Health | undefined> => {
+    const token = readToken();
+    try {
+      const r = await fetch(`${base()}/health`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(2000) });
+      return r.ok ? ((await r.json()) as Health) : { name: 'unknown' };
+    } catch {
+      return undefined;
+    }
+  };
+
+  /** A request with the core's token; status 0 when the core does not answer. */
+  const request = async (path: string, body: unknown, timeoutMs = 5000): Promise<{ status: number; json: any }> => {
+    const token = readToken();
+    try {
+      const r = await fetch(`${base()}${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      let json: any;
+      try {
+        json = await r.json();
+      } catch {
+        json = undefined;
+      }
+      return { status: r.status, json };
+    } catch {
+      return { status: 0, json: undefined };
+    }
+  };
+
+  const manager = new CoreManager({
+    version: VERSION,
+    ownerPid: process.pid,
+    health,
+    post: async (path, body) => (await request(path, body)).status,
+    spawnCore() {
+      const env: Record<string, string | undefined> = {
+        // Orca gives workers a reduced environment; the GPU tools need the standard folders.
+        ...withWindowsDefaults(process.env),
+        // Orca's own executable runs the core as Node (verified in step 0): users need no Node.
+        ELECTRON_RUN_AS_NODE: '1',
+        SOLOMONS_RING_OWNER_PID: String(process.pid),
+      };
+      const key = keyForCore();
+      if (key && cfg.backend.type === 'openai-compatible') env[cfg.backend.apiKeyEnv] = key;
+      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SERVER], {
+        cwd: cfg.dataDir,
+        env,
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+      child.on('error', (e) => orca.log(`cannot start the core: ${e.message}`));
+      child.unref();
+    },
+    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    log: (msg) => orca.log(msg),
+  });
+
+  // The relay at its stable path, for Orca's Command setting (step 4). The relay is Windows-only.
+  const binDir = join(cfg.dataDir, 'bin');
+  const relayPath = join(binDir, RELAY_EXE);
+  let relayInstall: RelayInstall = { status: 'no-source', path: relayPath };
+  let relayCopyVersion: string | null = null;
+  const writeRelaySettings = () => {
+    if (process.platform !== 'win32') return;
+    try {
+      const text = relayConfig({ dataDir: cfg.dataDir, binDir, port: cfg.port, ...readPluginState(cfg.dataDir) });
+      if (writeIfChanged(join(binDir, RELAY_CFG), text)) orca.log('relay settings written');
+    } catch (e) {
+      orca.log(`relay settings: ${(e as Error).message}`);
+    }
+  };
+  const setupRelay = async () => {
+    if (process.platform !== 'win32') return;
+    relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: join(PLUGIN_ROOT, 'relay', 'instruction.md'), binDir });
+    if (relayInstall.status === 'installed') orca.log(`relay copied to ${relayInstall.path}`);
+    else if (relayInstall.status !== 'current') orca.log(`relay: ${relayInstall.status}${relayInstall.detail ? `: ${relayInstall.detail}` : ''}`);
+    writeRelaySettings();
+    relayCopyVersion = await relayVersion(relayPath);
+  };
+
+  // What the relay would start as Claude Code, asked at most every 30 s (the panel polls).
+  let claudeSeen: { at: number; value: FoundClaude | null } = { at: 0, value: null };
+  const claudeFound = async () => {
+    if (Date.now() - claudeSeen.at > CHECK_MS) claudeSeen = { at: Date.now(), value: await findClaude(relayPath) };
+    return claudeSeen.value;
+  };
+  await setupRelay();
+
+  const show = async () => {
+    const s = statusOf(manager.state, t, {
+      paused: readPluginState(cfg.dataDir).paused,
+      relayProblem: manager.state.kind === 'ready' && Boolean(manager.state.health.relay?.problem),
+    });
+    try {
+      await orca.host.call('statusBar.update', { id: 'status', text: s.text, tone: s.tone, tooltip: s.tooltip });
+    } catch (e) {
+      orca.log(`status bar: ${(e as Error).message}`);
+    }
+  };
+
+  const check = async () => {
+    const h = await health();
+    // Our core, owned by us: only refresh the status. Anything else: ensure() decides.
+    if (h?.name === 'solomons-ring-core' && h.version === VERSION && h.owner_pid === process.pid) {
+      manager.refresh(h);
+    } else {
+      await manager.ensure();
+    }
+    await show();
+  };
+
+  const restartCore = async () => {
+    const s = await manager.restart();
+    await show();
+    return s;
+  };
+
+  /** Reads the settings and the key again, rewrites the relay settings, restarts the core. */
+  const reloadAndRestart = async () => {
+    await readKey();
+    cfg = loadConfig(process.env);
+    writeRelaySettings();
+    return restartCore();
+  };
+
+  // ---------------------------------------------------------------------------------------------
+  // The setup panel
+  // ---------------------------------------------------------------------------------------------
+
+  const panelState = async (): Promise<PanelState> => {
+    const h = await health();
+    if (h?.name === 'solomons-ring-core' && manager.state.kind === 'ready') manager.refresh(h);
+    const raw = readRaw(cfg.settingsFile);
+    const b = h?.backend;
+    let protection: PanelState['apiKey']['protection'] = 'unknown';
+    try {
+      protection = (await orca.host.call('secrets.protection', {})).status;
+    } catch {
+      // Older Orca: unknown.
+    }
+    const remoteUrl = b?.remote ? (b.base_url ?? b.url ?? null) : null;
+    let host: string | null = null;
+    try {
+      host = remoteUrl ? new URL(remoteUrl).host : null;
+    } catch {
+      host = null;
+    }
+    const seen = h?.relay;
+    const state = manager.state;
+    return {
+      versions: { plugin: PLUGIN_VERSION, core: h?.version ?? VERSION, relay: relayCopyVersion },
+      core: state.kind === 'ready' ? { kind: 'ready', version: h?.version ?? state.health.version } : state.kind === 'failed' ? { kind: 'failed', reason: state.reason } : { kind: 'starting' },
+      backend: b
+        ? {
+            type: b.type ?? '?',
+            state: b.state ?? '?',
+            remote: Boolean(b.remote),
+            host,
+            lastError: b.last_error ?? null,
+            hint: b.hint ?? null,
+            notReady: h?.translate_ready === false ? (h.not_ready ?? 'unknown') : null,
+          }
+        : null,
+      languages: knownLanguages(),
+      form: formOf(raw, cfg, languageOf(readPluginState(cfg.dataDir).locale)),
+      fresh: !cfg.configured,
+      approved: approvedOrigins(raw),
+      settingsFile: cfg.settingsFile,
+      settingsProblems: h?.settings?.problems ?? cfg.settingsProblems,
+      apiKey: { set: Boolean(apiKey), origin: apiKey ? apiKeyOrigin : null, protection },
+      relay: {
+        path: relayPath,
+        install: process.platform === 'win32' ? relayInstall.status : 'not-windows',
+        ...(relayInstall.detail ? { detail: relayInstall.detail } : {}),
+        version: relayCopyVersion,
+        claude: process.platform === 'win32' ? await claudeFound() : null,
+      },
+      seen: {
+        version: seen?.version ?? null,
+        lastChatAt: seen?.last_chat_at ?? null,
+        chats: seen?.chats ?? 0,
+        path: seen?.path ?? null,
+        isCopy: seen?.path ? sameFile(seen.path, relayPath) : null,
+        problem: seen?.problem ?? null,
+      },
+      switches: (({ paused, fold }) => ({ paused, fold }))(readPluginState(cfg.dataDir)),
+    };
+  };
+
+  // The texts of one language are made once per worker run (a translation takes a while).
+  const stringsCache = new Map<string, Promise<LoadedStrings>>();
+  orca.panels.handle('sr.strings', async (input): Promise<StringsAnswer> => {
+    // The tag becomes part of a file name: only a valid tag (review after step 4).
+    const locale = safeLocale(isObject(input) ? input.locale : undefined);
+    const ps = readPluginState(cfg.dataDir);
+    if (ps.locale !== locale) writePluginState(cfg.dataDir, { ...ps, locale });
+    let loaded = stringsCache.get(locale);
+    if (!loaded) {
+      const h = await health();
+      // Only a translator on this PC translates the panel's texts.
+      const ready = h?.name === 'solomons-ring-core' && h.translate_ready !== false && h.backend?.remote === false;
+      loaded = loadStrings({
+        pluginRoot: PLUGIN_ROOT,
+        dataDir: cfg.dataDir,
+        locale,
+        coreLanguage: ready ? h?.language : undefined,
+        translate: ready ? coreTranslator(request) : undefined,
+      });
+      stringsCache.set(locale, loaded);
+      // An English result is not kept: the translator may work at the next opening.
+      loaded.then((l) => l.source === 'english' && stringsCache.delete(locale)).catch(() => stringsCache.delete(locale));
+    }
+    // A translation of the texts takes a while: the panel shows English at once and asks again
+    // (review after step 4: it showed only a spinner, for minutes).
+    const l = await Promise.race([loaded.catch(() => undefined), new Promise<undefined>((r) => setTimeout(r, 1500))]);
+    if (!l) {
+      const now = await loadStrings({ pluginRoot: PLUGIN_ROOT, dataDir: cfg.dataDir, locale });
+      return { strings: now.strings, source: now.source, userFile: now.userFile, pending: stringsCache.has(locale) };
+    }
+    strings = l.strings;
+    await show();
+    return { strings: l.strings, source: l.source, userFile: l.userFile };
+  });
+
+  orca.panels.handle('sr.state', async () => panelState());
+
+  orca.panels.handle('sr.test', async (): Promise<TestAnswer> => {
+    const english = (await loadStrings({ pluginRoot: PLUGIN_ROOT, dataDir: cfg.dataDir, locale: 'en' })).strings;
+    const sample = english['check.translator.sample'];
+    const t0 = Date.now();
+    const r = await request('/translate/items', { items: [sample], session: 'setup-panel', deadline_ms: 90_000 }, 100_000);
+    if (r.status !== 200) return { ok: false, error: r.status === 0 ? 'no answer' : `HTTP ${r.status}${r.json?.error ? `: ${r.json.error}` : ''}` };
+    const item = r.json?.items?.[0];
+    if (!item?.translated) return { ok: false, status: String(r.json?.status ?? '?') };
+    return { ok: true, text: String(item.text), ms: Date.now() - t0 };
+  });
+
+  // Every field must be a string of a sane length (review after step 4).
+  const MAX_FIELD = 4096;
+  const formFrom = (f: Record<string, unknown>): SettingsForm | null => {
+    const keys = ['language', 'baseUrl', 'model', 'extraBody', 'server', 'modelFile', 'draftModel', 'url'] as const;
+    if (f.type !== 'openai-compatible' && f.type !== 'llama-server') return null;
+    for (const k of keys) if (typeof f[k] !== 'string' || (f[k] as string).length > MAX_FIELD) return null;
+    const s = (k: (typeof keys)[number]) => f[k] as string;
+    return {
+      language: s('language'),
+      type: f.type,
+      baseUrl: s('baseUrl'),
+      model: s('model'),
+      extraBody: s('extraBody'),
+      server: s('server'),
+      modelFile: s('modelFile'),
+      draftModel: s('draftModel'),
+      url: s('url'),
+    };
+  };
+
+  orca.panels.handle('sr.save', (input): Promise<SaveAnswer> =>
+    serial(async () => {
+      const form = isObject(input) && isObject(input.form) ? formFrom(input.form) : null;
+      if (!form) return { ok: false, problems: ['invalid request'] };
+      const current = readSettings(cfg.settingsFile);
+      // A file that cannot be read may hold the user's settings: never overwrite it.
+      if ('unreadable' in current) return { ok: false, problems: ['settings.unreadable', current.unreadable] };
+      // Consent is stored as the server's origin; the core refuses other servers outside this PC.
+      const origin = remoteOrigin(form);
+      const approved = origin !== null && approvedOrigins(current.raw).includes(origin);
+      if (origin && !approved && isObject(input) && input.consent !== true) return { ok: false, problems: ['settings.needConsent'] };
+      const applied = applyForm(current.raw, form, origin && !approved ? origin : undefined);
+      if ('error' in applied) return { ok: false, problems: ['settings.badJson'] };
+      const problems = validate(applied.raw, cfg.settingsFile, cfg.dataDir);
+      if (problems.length > 0) return { ok: false, problems };
+      writeSettings(cfg.settingsFile, applied.raw);
+      orca.log(`settings saved from the panel${origin && !approved ? ` (approved ${origin})` : ''}`);
+      stringsCache.clear();
+      const st = await reloadAndRestart();
+      return { ok: st.kind === 'ready', saved: true, problems: st.kind === 'failed' ? [st.reason] : [], state: await panelState() };
+    }),
+  );
+
+  orca.panels.handle('sr.apiKey', (input) =>
+    serial(async () => {
+      // A malformed request changes nothing (it used to delete the key).
+      if (!isObject(input) || typeof input.key !== 'string' || input.key.length > MAX_FIELD) return panelState();
+      const key = input.key.trim();
+      if (key) {
+        // The key belongs to the server named in the form; the core gets it only for that server.
+        const origin = typeof input.baseUrl === 'string' ? originOf(input.baseUrl.trim()) : '';
+        if (!origin) return panelState();
+        await orca.secrets.set('apiKey', key);
+        await orca.secrets.set('apiKeyOrigin', origin);
+        orca.log(`API key stored for ${origin}`);
+      } else {
+        await orca.secrets.delete('apiKey');
+        await orca.secrets.delete('apiKeyOrigin');
+        orca.log('API key removed');
+      }
+      if (cfg.backend.type === 'openai-compatible') await reloadAndRestart();
+      else await readKey();
+      return panelState();
+    }),
+  );
+
+  const setSwitch = async (change: { paused?: boolean; fold?: boolean }) => {
+    const ps = readPluginState(cfg.dataDir);
+    writePluginState(cfg.dataDir, { ...ps, ...change });
+    writeRelaySettings();
+    await show();
+  };
+
+  orca.panels.handle('sr.switch', async (input) => {
+    if (isObject(input)) {
+      await setSwitch({
+        ...(typeof input.paused === 'boolean' ? { paused: input.paused } : {}),
+        ...(typeof input.fold === 'boolean' ? { fold: input.fold } : {}),
+      });
+    }
+    return panelState();
+  });
+
+  // Copies only the relay's path: the panel needs nothing else (review after step 4).
+  orca.panels.handle('sr.copy', async () => {
+    try {
+      await copyToClipboard(relayPath);
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+  });
+
+  orca.panels.handle('sr.scan', async () => ({ servers: await scanServers() }));
+
+  const diagnostics = async () =>
+    diagnosticsText({
+      pluginVersion: PLUGIN_VERSION,
+      hostApi: `${orca.api.major}.${orca.api.minor}`,
+      coreVersion: VERSION,
+      relayCopy: { path: relayPath, version: relayCopyVersion, install: relayInstall.status },
+      health: await health(),
+      pluginState: readPluginState(cfg.dataDir),
+      settingsFile: cfg.settingsFile,
+      dataDir: cfg.dataDir,
+    });
+
+  orca.panels.handle('sr.diagnostics', async () => {
+    try {
+      await copyToClipboard(await diagnostics());
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+  });
+
+  orca.panels.handle('sr.clearProblem', async () => {
+    await request('/relay/report', { event: 'clear' });
+    await check();
+    return panelState();
+  });
+
+  orca.panels.handle('sr.restart', () =>
+    serial(async () => {
+      await reloadAndRestart();
+      return panelState();
+    }),
+  );
+
+  orca.panels.handle('sr.clearCache', async () => ({ ok: (await request('/cache/clear', {})).status === 200 }));
+
+  // ---------------------------------------------------------------------------------------------
+  // Commands (titles in the manifest; results in the user's language)
+  // ---------------------------------------------------------------------------------------------
+
+  orca.commands.register('solomons-ring.restartCore', async () => {
+    const s = await serial(reloadAndRestart);
+    return s.kind === 'ready' ? t('check.core.ok', { version: VERSION }) : t('check.core.failed', { reason: s.kind === 'failed' ? s.reason : t('check.core.starting') });
+  });
+
+  orca.commands.register('solomons-ring.clearCache', async () => {
+    const r = await request('/cache/clear', {});
+    return r.status === 200 ? t('help.done') : `HTTP ${r.status}`;
+  });
+
+  orca.commands.register('solomons-ring.togglePause', async () => {
+    const paused = !readPluginState(cfg.dataDir).paused;
+    await setSwitch({ paused });
+    return t(paused ? 'cmd.paused' : 'cmd.resumed');
+  });
+
+  orca.commands.register('solomons-ring.toggleFold', async () => {
+    const fold = !readPluginState(cfg.dataDir).fold;
+    await setSwitch({ fold });
+    return t(fold ? 'cmd.foldOn' : 'cmd.foldOff');
+  });
+
+  orca.commands.register('solomons-ring.diagnostics', async () => {
+    try {
+      await copyToClipboard(await diagnostics());
+      return t('cmd.diagnostics');
+    } catch (e) {
+      return (e as Error).message;
+    }
+  });
+
+  await show();
+  await check();
+  timer = setInterval(() => {
+    check().catch((e) => orca.log(`check: ${(e as Error).message}`));
+  }, CHECK_MS);
+}
+
+export function deactivate(): void {
+  // The core keeps running: without its owner it ends after its idle time, and the next worker
+  // finds it. The relay copy stays, so Orca's Command setting keeps working.
+  clearInterval(timer);
+}

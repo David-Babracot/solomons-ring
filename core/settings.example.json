@@ -1,0 +1,18 @@
+{
+  "port": 8790,
+  "language": "ja",
+  "coreIdleMs": 10800000,
+  "maxPieceChars": 1200,
+  "backend": {
+    "type": "llama-server",
+    "server": "C:\\path\\to\\llama.cpp\\llama-server.exe",
+    "model": "C:\\path\\to\\models\\plamo-3-translate-31b-Q4_K_M.gguf",
+    "port": 8095,
+    "scanPorts": [8091, 8092, 8093, 8094, 8095, 8080],
+    "needFreeMiB": 20300,
+    "draftModel": "models\\plamo-3-translate-0.8b-Q4_K_M.gguf",
+    "draftMax": 8,
+    "draftExtraMiB": 700,
+    "idleMs": 600000
+  }
+}

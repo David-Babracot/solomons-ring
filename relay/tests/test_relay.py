@@ -1,0 +1,611 @@
+"""Tests of solomons-ring-relay.exe against fake_claude.py and a fake core service. No real
+claude runs, so no tokens are used.
+
+Usage: uv run python -X utf8 relay/tests/test_relay.py
+
+Each test copies the built relay into a temporary folder with its own settings file.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+BUILT = HERE.parent / "target" / "release" / "solomons-ring-relay.exe"
+FAKE = HERE / "fake_claude.py"
+CFG = "solomons-ring-relay.cfg"
+VERSION_FLAG = "--solomons-ring-relay-version"
+RELAY_VERSION = re.search(r'^version = "(.+)"', (HERE.parent / "Cargo.toml").read_text(encoding="utf-8"), re.M).group(1)
+
+sys.path.insert(0, str(HERE))
+from fake_claude import LINES, MAIN_TEXT_INDEX  # noqa: E402
+
+FAILS: list[str] = []
+ORIGINAL = [l.encode("utf-8") for l in LINES]
+
+
+def check(name: str, ok: bool, detail: str = "") -> None:
+    print(("ok   " if ok else "FAIL ") + name + (f": {detail}" if detail and not ok else ""))
+    if not ok:
+        FAILS.append(name)
+
+
+class FakeCore:
+    """Answers like the core service. `delay` holds each translation; `status` is returned."""
+
+    def __init__(self, delay: float = 0.0, status: str = "ok") -> None:
+        self.delay, self.status = delay, status
+        # Like a core with the target language Japanese. None: the field is missing (an old core).
+        self.mark: str | None = "〔未訳〕"
+        self.fold_label: str | None = "原文 (English)"
+        self.language_name = "Japanese"
+        # Question strings that stay English: the core puts its mark in front of them.
+        self.untranslated: set[str] = set()
+        self.requests: list[dict] = []
+        # The Authorization header of each POST (step 2: the relay sends the core's token).
+        self.auth: list[str | None] = []
+        self.prefetches: list[dict] = []
+        # POST /relay/report bodies (relay 0.6.0, core 0.11.0).
+        self.reports: list[dict] = []
+        self.warms = 0
+        # Extra fields of GET /health (core 0.12: translate_ready, not_ready).
+        self.health: dict = {}
+        core = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *a) -> None:  # quiet
+                pass
+
+            def reply(self, body: dict) -> None:
+                data = json.dumps(body, ensure_ascii=False).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def do_GET(self) -> None:
+                self.reply({"ok": True, "name": "solomons-ring-core", "language_name": core.language_name, **core.health})
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+                core.auth.append(self.headers.get("Authorization"))
+                if self.path == "/warm":
+                    core.warms += 1
+                    return self.reply({"ok": True})
+                if self.path == "/prefetch":
+                    core.prefetches.append(body)
+                    return self.reply({"queued": 1, "known": 0})
+                if self.path == "/relay/report":
+                    core.reports.append(body)
+                    return self.reply({"ok": True})
+                core.requests.append(body)
+                time.sleep(core.delay)
+                if self.path == "/translate/items":
+                    # A question card (core 0.10): one answer per string; English ones come back
+                    # unchanged with translated: false.
+                    items = [{"text": s, "translated": False} if s in core.untranslated else {"text": "訳:" + s, "translated": True} for s in body["items"]]
+                    return self.reply({"items": items, "status": core.status})
+                text = "訳:" + body["text"]
+                reply = {"text": text, "status": core.status}
+                if core.mark is not None:
+                    reply["mark"] = core.mark
+                if core.fold_label is not None:
+                    reply["fold_label"] = core.fold_label
+                self.reply(reply)
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    @property
+    def addr(self) -> str:
+        return f"127.0.0.1:{self.server.server_address[1]}"
+
+    def close(self) -> None:
+        self.server.shutdown()
+
+
+def setup(tmp: Path, **settings: str) -> Path:
+    exe = tmp / "solomons-ring-relay.exe"
+    shutil.copy2(BUILT, exe)
+    # The fake claude lives in a folder whose name starts with "n" after a backslash, as
+    # "C:\Program Files\nodejs" does: a path must never be read as an escape.
+    nested = tmp / "nfake"
+    nested.mkdir(exist_ok=True)
+    shutil.copy2(FAKE, nested / FAKE.name)
+    lines = [f"claude = {sys.executable}", "claude_arg = -X", "claude_arg = utf8", f"claude_arg = {nested / FAKE.name}"]
+    # A token file of the test, never the user's real one.
+    (tmp / "core.token").write_text("abc123", encoding="utf-8")
+    if "core_token_file" not in settings:
+        lines.append(f"core_token_file = {tmp / 'core.token'}")
+    lines += [f"{k} = {v}" for k, v in settings.items()]
+    (tmp / CFG).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return exe
+
+
+def run(exe: Path, args: list[str], stdin: bytes) -> tuple[int, list[bytes]]:
+    p = subprocess.run([str(exe), *args], input=stdin, capture_output=True, timeout=60)
+    return p.returncode, p.stdout.split(b"\n")[:-1]
+
+
+def alive(pid: int) -> bool:
+    # tasklist writes its "no task" message in the console code page, not in UTF-8.
+    out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace").stdout
+    return str(pid) in out
+
+
+CHAT = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json"]
+
+
+def test_translate() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        exe = setup(Path(d), core=core.addr)
+        code, out = run(exe, CHAT, b'{"type":"user"}\n')
+        check("translate: exit code of claude is returned", code == 7, str(code))
+        body = out[2:]
+        changed = [i for i, (a, b) in enumerate(zip(body, ORIGINAL)) if a != b]
+        check("translate: only the main text message changed", changed == [MAIN_TEXT_INDEX] and len(body) == len(ORIGINAL), str(changed))
+        before, after = json.loads(ORIGINAL[MAIN_TEXT_INDEX]), json.loads(body[MAIN_TEXT_INDEX])
+        text = before["message"]["content"][0]["text"]
+        want = "訳:" + text + "\n\n<details>\n<summary>原文 (English)</summary>\n\n" + text + "\n\n</details>"
+        check("translate: text is translation + folded original", after["message"]["content"][0]["text"] == want, repr(after["message"]["content"][0]["text"][:80]))
+        after["message"]["content"][0]["text"] = text
+        check("translate: nothing else in the message changed", after == before)
+        check("translate: key order is kept", list(after) == list(before) and list(after["message"]) == list(before["message"]))
+        check("translate: numbers keep their digits", b'"cost":1.50' in body[MAIN_TEXT_INDEX])
+        check("translate: U+2028 stays escaped", " ".encode() not in body[MAIN_TEXT_INDEX] and b"\\u2028" in body[MAIN_TEXT_INDEX])
+        check("translate: one request with session and cwd", len(core.requests) == 1 and core.requests[0]["session"] == "s1"
+              and core.requests[0]["cwd"] and 29000 <= core.requests[0]["deadline_ms"] <= 30000, str(core.requests))
+        check("translate: the user message warms PLaMo", core.warms == 1, str(core.warms))
+        check("token: every request carries the core's token", core.auth and all(a == "Bearer abc123" for a in core.auth), str(core.auth))
+        (Path(d) / "core.token").write_text("new456", encoding="utf-8")
+        core.auth.clear()
+        run(exe, CHAT, b'{"type":"user"}\n')
+        check("token: a new token is read at the next request", core.auth and all(a == "Bearer new456" for a in core.auth), str(core.auth))
+        (Path(d) / "core.token").unlink()
+        core.auth.clear()
+        run(exe, CHAT, b'{"type":"user"}\n')
+        check("token: without a token file, no header", core.auth and all(a is None for a in core.auth), str(core.auth))
+        argv = json.loads(out[0])["argv"]
+        check("translate: no instruction and no language without settings", argv == CHAT, str(argv))
+    core.close()
+
+
+def test_fold_off_and_status() -> None:
+    core = FakeCore(status="skipped")
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr, fold="off")
+        _, out = run(exe, CHAT, b"{}\n")
+        check("status skipped: the original passes", out[2:] == ORIGINAL)
+        core.status = "partial"
+        time.sleep(1.1)
+        _, out = run(exe, CHAT, b"{}\n")
+        text = json.loads(ORIGINAL[MAIN_TEXT_INDEX])["message"]["content"][0]["text"]
+        check("fold off: only the translation", json.loads(out[2 + MAIN_TEXT_INDEX])["message"]["content"][0]["text"] == "訳:" + text)
+    core.close()
+
+
+def test_core_down() -> None:
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "instruction.md").write_text("Write English.\n", encoding="utf-8")
+        exe = setup(tmp, core="127.0.0.1:9", instruction_file=str(tmp / "instruction.md"), language="English")
+        t0 = time.perf_counter()
+        code, out = run(exe, CHAT, b"{}\n")
+        took = time.perf_counter() - t0
+        check("core down: every line is the original", code == 7 and out[2:] == ORIGINAL, str(code))
+        check("core down: no instruction and no language (fail-safe)", json.loads(out[0])["argv"] == CHAT, out[0][:120].decode())
+        check("core down: no long wait (core_wait_ms 2.5 s)", took < 6, f"{took:.1f}s")
+
+
+def test_core_not_ready() -> None:
+    """Review after step 4: a core that answers but cannot translate leaves the chat unchanged."""
+    core = FakeCore()
+    core.health = {"translate_ready": False, "not_ready": "unconfigured"}
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "instruction.md").write_text("Write English.\n", encoding="utf-8")
+        exe = setup(tmp, core=core.addr, instruction_file=str(tmp / "instruction.md"), language="English", log="on", log_dir=str(tmp))
+        t0 = time.perf_counter()
+        code, out = run(exe, CHAT, b"{}\n")
+        took = time.perf_counter() - t0
+        check("not ready: every line is the original", code == 7 and out[2:] == ORIGINAL, str(code))
+        check("not ready: no instruction and no language", json.loads(out[0])["argv"] == CHAT, out[0][:120].decode())
+        check("not ready: no translation request and no wait", not core.requests and took < 2, f"{len(core.requests)} {took:.1f}s")
+        log = (tmp / "relay.log").read_text(encoding="utf-8")
+        check("not ready: the log names the reason", "not ready (unconfigured)" in log, log[-300:])
+        # Ready again (or an old core without the field): translated as before.
+        core.health = {"translate_ready": True}
+        _, out = run(exe, CHAT, b"{}\n")
+        check("ready: the main text is translated", out[2 + MAIN_TEXT_INDEX] != ORIGINAL[MAIN_TEXT_INDEX] and len(core.requests) == 1)
+        # Huge times in the settings: no overflow, the chat still runs (clamped).
+        exe = setup(tmp, core=core.addr, deadline_ms="18446744073709551615", core_wait_ms="18446744073709551615", question_deadline_ms="99999999999999")
+        code, out = run(exe, CHAT, b"{}\n")
+        check("huge times: clamped, the chat runs and translates", code == 7 and len(out) == len(ORIGINAL) + 2 and len(core.requests) == 2, f"{code} {len(out)}")
+    core.close()
+
+
+def test_failsafe_and_search() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        shutil.copy2(BUILT, tmp / "v.exe")
+        code, out = run(tmp / "v.exe", [VERSION_FLAG], b"")
+        check("version flag: the relay answers itself", code == 0 and out == [RELAY_VERSION.encode()], repr(out))
+
+        # B: a relay named claude.exe that runs the fake claude unchanged (plain).
+        b = tmp / "b"
+        b.mkdir()
+        setup(b, core=core.addr, plain="on").rename(b / "claude.exe")
+        # A: a relay without a settings file, which must find B on PATH.
+        a = tmp / "a"
+        a.mkdir()
+        shutil.copy2(BUILT, a / "solomons-ring-relay.exe")
+        env = dict(os.environ, PATH=str(b), USERPROFILE=str(tmp))
+        p = subprocess.run([str(a / "solomons-ring-relay.exe"), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        out = p.stdout.split(b"\n")[:-1]
+        check("search: claude.exe found on PATH", p.returncode == 7 and out and json.loads(out[0]).get("type") == "fake", repr(p.stderr[-200:]))
+        check("no settings file: the chat runs unchanged", out[2:] == ORIGINAL and json.loads(out[0])["argv"] == CHAT and not core.requests and not core.reports)
+
+        # C: a relay named claude.exe alone on PATH must not start itself.
+        c = tmp / "c"
+        c.mkdir()
+        shutil.copy2(BUILT, c / "claude.exe")
+        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp))
+        p = subprocess.run([str(c / "claude.exe"), "--version"], capture_output=True, timeout=30, env=env)
+        check("search: never the relay itself", p.returncode == 127 and b"was found on PATH" in p.stderr, f"{p.returncode} {p.stderr[-200:]!r}")
+
+        # D (review after step 4): an npm install has only claude.cmd; the relay runs its target.
+        npm = tmp / "npm"
+        target_dir = npm / "node_modules" / "@anthropic-ai" / "claude-code" / "bin"
+        target_dir.mkdir(parents=True)
+        shutil.copy2(b / "claude.exe", target_dir / "claude.exe")
+        for name in ("solomons-ring-relay.cfg", "core.token"):
+            shutil.copy2(b / name, target_dir / name)
+        shutil.copytree(b / "nfake", target_dir / "nfake")
+        (npm / "claude.cmd").write_text('@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n', encoding="utf-8")
+        env = dict(os.environ, PATH=str(npm), USERPROFILE=str(tmp))
+        p = subprocess.run([str(a / "solomons-ring-relay.exe"), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
+        found = json.loads(p.stdout or b"{}")
+        check("find flag: the target of claude.cmd", found.get("found") and found.get("kind") == "shim" and found.get("program", "").endswith("bin\\claude.exe"), repr(p.stdout[-300:]))
+        p = subprocess.run([str(a / "solomons-ring-relay.exe"), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        out = p.stdout.split(b"\n")[:-1]
+        check("search: an npm claude.cmd is run through its target", p.returncode == 7 and out and json.loads(out[0]).get("type") == "fake", repr(p.stderr[-200:]))
+        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp))
+        p = subprocess.run([str(c / "claude.exe"), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
+        check("find flag: nothing found", json.loads(p.stdout or b"{}") == {"found": False}, repr(p.stdout))
+
+        # The user's file wins over the plugin's file, and its change is seen while a chat runs.
+        exe = setup(tmp, core=core.addr)
+        (tmp / "solomons-ring-relay.user.cfg").write_text("fold = off\n", encoding="utf-8")
+        _, out = run(exe, CHAT, b"{}\n")
+        text = json.loads(ORIGINAL[MAIN_TEXT_INDEX])["message"]["content"][0]["text"]
+        check("user settings: fold = off from the user's file", json.loads(out[2 + MAIN_TEXT_INDEX])["message"]["content"][0]["text"] == "訳:" + text)
+    core.close()
+
+
+def test_reports() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        run(exe, CHAT, b"{}\n")
+        check("report: one chat report with the version and the path of claude",
+              core.reports == [{"event": "chat", "version": RELAY_VERSION, "claude": sys.executable, "path": str(exe)}], json.dumps(core.reports)[:300])
+        check("report: the fixed lines cause no problem report", not any(r["event"] == "problem" for r in core.reports))
+
+        # Claude Code writes JSON with spaces: the byte patterns miss the reply.
+        spaced = '{"type": "assistant", "message": {"content": [{"type": "text", "text": "Hi"}]}, "parent_tool_use_id": null}'
+        path = tmp / "spaced.jsonl"
+        path.write_text(spaced + "\n" + spaced + "\n", encoding="utf-8")
+        core.reports.clear()
+        p = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=dict(os.environ, FAKE_CLAUDE_LINES=str(path)))
+        out = p.stdout.split(b"\n")[:-1]
+        problems = [r for r in core.reports if r["event"] == "problem"]
+        check("report: a missed message type is reported once, without text",
+              problems == [{"event": "problem", "version": RELAY_VERSION, "kind": "an assistant message was not recognised by its bytes"}], json.dumps(core.reports)[:300])
+        check("report: the missed lines still pass unchanged", out[2:] == [spaced.encode()] * 2)
+
+        core.reports.clear()
+        env = custom_lines(tmp, [{"type": "assistant", "message": {"content": "Hi"}, "parent_tool_use_id": None}])
+        subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        kinds = [r.get("kind") for r in core.reports if r["event"] == "problem"]
+        check("report: an assistant message without a content list", kinds == ["an assistant message without a content list"], str(kinds))
+
+        # Review after step 4: a "type" inside a nested object does not decide the line's type.
+        core.reports.clear()
+        core.requests.clear()
+        nested = {"type": "assistant", "message": {"content": [
+            {"type": "tool_use", "id": "t1", "name": "Write", "input": {"note": {"type": "stream_event"}}},
+            {"type": "text", "text": "Done."}]}, "parent_tool_use_id": None}
+        env = custom_lines(tmp, [nested])
+        p = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        out = p.stdout.split(b"\n")[:-1]
+        check("top-level type: a nested stream_event does not hide the assistant message",
+              len(core.requests) == 1 and core.requests[0]["text"] == "Done." and b"\\u8a33" not in out[-1] and "訳:Done.".encode() in out[-1], repr(out[-1][:200]))
+    core.close()
+
+
+def test_settings_in_args() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        (tmp / "instruction.md").write_text("# Reply language\nWrite English.\n", encoding="utf-8")
+        exe = setup(tmp, core=core.addr, instruction_file=str(tmp / "instruction.md"), language="English")
+        _, out = run(exe, CHAT + ["--settings", '{"fastMode":false}'], b"{}\n")
+        argv = json.loads(out[0])["argv"]
+        check("chat: instruction added", argv[:2] == ["--append-system-prompt", "# Reply language\nWrite English."], str(argv))
+        check("chat: language merged into --settings", argv[-2:] == ["--settings", '{"fastMode":false,"language":"English"}'], str(argv))
+        _, out = run(exe, ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--settings", '{"disableAllHooks":true}'], b"{}\n")
+        argv = json.loads(out[0])["argv"]
+        check("discovery run with -p: arguments and lines unchanged",
+              argv == ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--settings", '{"disableAllHooks":true}']
+              and out[2:] == ORIGINAL, str(argv))
+        cfg = tmp / CFG
+        cfg.write_text(cfg.read_text(encoding="utf-8") + "plain = on\n", encoding="utf-8")
+        n = len(core.requests)
+        _, out = run(exe, CHAT, b"{}\n")
+        check("plain: nothing changes", out[2:] == ORIGINAL and json.loads(out[0])["argv"] == CHAT and len(core.requests) == n)
+    core.close()
+
+
+def test_direct() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        exe = setup(Path(d), core=core.addr, language="English")
+        code, out = run(exe, ["--version"], b'{"type":"user"}\n')
+        check("direct mode: lines and arguments unchanged, exit code returned",
+              code == 7 and out[2:] == ORIGINAL and json.loads(out[0])["argv"] == ["--version"] and not core.requests, str(code))
+    core.close()
+
+
+def test_interrupt_releases() -> None:
+    core = FakeCore(delay=8)
+    with tempfile.TemporaryDirectory() as d:
+        exe = setup(Path(d), core=core.addr)
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert p.stdin and p.stdout
+        n = len(LINES) + 1
+        p.stdout.readline()
+        p.stdin.write(b'{"type":"user","message":{}}\n')
+        p.stdin.flush()
+        head = [p.stdout.readline() for _ in range(1 + MAIN_TEXT_INDEX)]  # echo and the lines before the held one
+        time.sleep(0.5)
+        t0 = time.perf_counter()
+        p.stdin.write(b'{"request_id":"r1","type":"control_request","request":{"subtype":"interrupt","cancel_queued":true}}\n')
+        p.stdin.flush()
+        rest = [p.stdout.readline() for _ in range(n - 1 - MAIN_TEXT_INDEX)]
+        took = time.perf_counter() - t0
+        check("interrupt: the held message is released at once, unchanged",
+              took < 1.0 and rest[0].rstrip(b"\r\n") == ORIGINAL[MAIN_TEXT_INDEX] and len(head) == 1 + MAIN_TEXT_INDEX, f"{took:.2f}s {rest[0][:60]!r}")
+        p.stdin.close()
+        p.wait(timeout=30)
+    core.close()
+
+
+def test_deadline() -> None:
+    core = FakeCore(delay=10)
+    with tempfile.TemporaryDirectory() as d:
+        exe = setup(Path(d), core=core.addr, deadline_ms="300")
+        t0 = time.perf_counter()
+        code, out = run(exe, CHAT, b"{}\n")
+        took = time.perf_counter() - t0
+        check("deadline: the original passes after the deadline and the margin", out[2:] == ORIGINAL and 3.0 < took < 6.0, f"{took:.1f}s")
+    core.close()
+
+
+def test_kill_and_end() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        pid_file = tmp / "fake.pid"
+        env = dict(os.environ, FAKE_CLAUDE_PID_FILE=str(pid_file))
+        p = subprocess.Popen([str(exe), *CHAT, "--linger"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        assert p.stdout
+        p.stdout.readline()
+        fake_pid = int(pid_file.read_text())
+        check("kill: fake claude runs", alive(fake_pid))
+        subprocess.run(["taskkill", "/PID", str(p.pid), "/F"], capture_output=True)  # the relay only, not the tree
+        p.wait(timeout=10)
+        time.sleep(1.0)
+        check("kill: claude dies with the relay", not alive(fake_pid))
+
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert p.stdin and p.stdout
+        p.stdout.readline()
+        t0 = time.perf_counter()
+        p.stdin.close()
+        code = p.wait(timeout=10)
+        took = time.perf_counter() - t0
+        check("end: the relay ends after the input ends, within 1.5 s", code == 7 and took < 1.5, f"code {code}, {took:.2f}s")
+    core.close()
+
+
+def compact(value: dict) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def custom_lines(tmp: Path, lines: list[dict]) -> dict:
+    path = tmp / "lines.jsonl"
+    path.write_text("\n".join(compact(l) for l in lines) + "\n", encoding="utf-8")
+    return dict(os.environ, FAKE_CLAUDE_LINES=str(path))
+
+
+def test_prefetch() -> None:
+    core = FakeCore()
+    def ev(event: dict) -> dict:
+        return {"type": "stream_event", "event": event, "session_id": "s1", "parent_tool_use_id": None}
+    def delta(text: str) -> dict:
+        return ev({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}})
+    lines = [
+        ev({"type": "message_start", "message": {}}),
+        ev({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+        delta("Para one.\n"), delta("\nPara two"), delta(" more.\n\nTail"),
+        {"type": "stream_event", "event": {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Sub one.\n\n"}},
+         "session_id": "s1", "parent_tool_use_id": "toolu_9"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": "Para one.\n\nPara two more.\n\nTail"}]}, "parent_tool_use_id": None, "session_id": "s1"},
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        env = custom_lines(tmp, lines)
+        p = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        out = p.stdout.split(b"\n")[:-1]
+        texts = [r["text"] for r in core.prefetches]
+        check("prefetch: the finished parts go to the core", "Para one.\n\nPara two more.\n\n" in texts and all(t.endswith("\n\n") for t in texts), repr(texts))
+        check("prefetch: no part of a subagent, no unfinished tail", not any("Sub one" in t or "Tail" in t for t in texts), repr(texts))
+        check("prefetch: stream lines pass unchanged", out[2:7] == [compact(l).encode() for l in lines[:5]])
+        check("prefetch: the final message is still translated", len(core.requests) == 1)
+        cfg = tmp / CFG
+        cfg.write_text(cfg.read_text(encoding="utf-8") + "prefetch = off\n", encoding="utf-8")
+        core.prefetches.clear()
+        subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        check("prefetch off: nothing sent", core.prefetches == [], repr(core.prefetches))
+    core.close()
+
+
+def test_question() -> None:
+    core = FakeCore()
+    questions = [
+        {"question": "Which fruit?", "header": "Fruit", "multiSelect": False,
+         "options": [{"label": "Apple", "description": "Crisp."}, {"label": "Banana (Recommended)", "description": "Sweet."}]},
+        {"question": "Which colors?", "header": "Colors", "multiSelect": True,
+         "options": [{"label": "Red"}, {"label": "Blue"}]},
+    ]
+    lines = [
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": questions}}]},
+         "parent_tool_use_id": None, "session_id": "s1"},
+        {"type": "control_request", "request_id": "req_1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+         "input": {"questions": questions}, "tool_use_id": "toolu_q", "requires_user_interaction": True}},
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        env = custom_lines(tmp, lines)
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        assert p.stdin and p.stdout
+        p.stdout.readline()
+        p.stdin.write(b'{"type":"user"}\n')
+        p.stdin.flush()
+        p.stdout.readline()  # echo
+        tool_line = json.loads(p.stdout.readline())
+        req_line = json.loads(p.stdout.readline())
+        shown = req_line["request"]["input"]["questions"]
+        want = [
+            {"question": "訳:Which fruit?", "header": "訳:Fruit", "multiSelect": False,
+             "options": [{"label": "訳:Apple", "description": "訳:Crisp."}, {"label": "訳:Banana (Recommended)", "description": "訳:Sweet."}]},
+            {"question": "訳:Which colors?", "header": "訳:Colors", "multiSelect": True,
+             "options": [{"label": "訳:Red"}, {"label": "訳:Blue"}]},
+        ]
+        check("question: the request shows the translated card", shown == want, json.dumps(shown, ensure_ascii=False)[:200])
+        check("question: the tool call shows the same card", tool_line["message"]["content"][0]["input"]["questions"] == want)
+        check("question: one translation for the tool call and the request", len(core.requests) == 1, str(len(core.requests)))
+        check("question: the strings go as items, without (Recommended)",
+              core.requests[0].get("items") == ["Which fruit?", "Fruit", "Apple", "Crisp.", "Banana", "Sweet.", "Which colors?", "Colors", "Red", "Blue"],
+              json.dumps(core.requests[0], ensure_ascii=False)[:200])
+        check("question: other fields unchanged", req_line["request"]["tool_use_id"] == "toolu_q" and req_line["request_id"] == "req_1")
+        answer = {"type": "control_response", "response": {"subtype": "success", "request_id": "req_1", "response": {
+            "behavior": "allow", "toolUseID": "toolu_q",
+            "updatedInput": {"questions": want, "answers": {"訳:Which fruit?": "訳:Banana (Recommended)", "訳:Which colors?": ["訳:Red", "赤と青の間"]},
+                             "annotations": {"訳:Which fruit?": {"notes": "メモ"}}}}}}
+        p.stdin.write((json.dumps(answer, ensure_ascii=False) + "\n").encode())
+        p.stdin.flush()
+        echo = json.loads(p.stdout.readline())
+        got = json.loads(echo["line"])["response"]["response"]["updatedInput"]
+        check("answer: claude reads its own English card", got["questions"] == questions, json.dumps(got, ensure_ascii=False)[:200])
+        check("answer: keys and labels back in English, free text kept",
+              got["answers"] == {"Which fruit?": "Banana (Recommended)", "Which colors?": ["Red", "赤と青の間"]}, json.dumps(got["answers"], ensure_ascii=False))
+        check("answer: annotation keys back in English", got.get("annotations") == {"Which fruit?": {"notes": "メモ"}})
+        # A response to a request that the relay did not translate passes unchanged.
+        other = b'{"type":"control_response","response":{"subtype":"success","request_id":"req_9","response":{"behavior":"allow","updatedInput":{"a":1}}}}\n'
+        for _ in range(len(lines)):
+            p.stdout.readline()
+        p.stdin.write(other)
+        p.stdin.flush()
+        echo = json.loads(p.stdout.readline())
+        check("answer: other responses pass unchanged", echo["line"].encode() == other, echo["line"][:80])
+        p.stdin.close()
+        p.wait(timeout=30)
+        cfg = tmp / CFG
+        cfg.write_text(cfg.read_text(encoding="utf-8") + "questions = off\n", encoding="utf-8")
+        n = len(core.requests)
+        out = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env).stdout.split(b"\n")[:-1]
+        check("questions off: the card passes unchanged", out[2:] == [compact(l).encode() for l in lines] and len(core.requests) == n)
+    core.close()
+
+
+def summary_of(out: list[bytes]) -> str:
+    text = json.loads(out[2 + MAIN_TEXT_INDEX])["message"]["content"][0]["text"]
+    m = re.search(r"<summary>(.*?)</summary>", text)
+    return m.group(1) if m else ""
+
+
+def test_language() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        core.fold_label = "Original (Englisch)"
+        exe = setup(tmp, core=core.addr)
+        _, out = run(exe, CHAT, b"{}\n")
+        check("language: the fold label comes from the core", summary_of(out) == "Original (Englisch)", summary_of(out))
+        core.fold_label = None
+        _, out = run(exe, CHAT, b"{}\n")
+        check("language: without a label from the core, an English label", summary_of(out) == "Original (English)", summary_of(out))
+        time.sleep(1.1)
+        exe = setup(tmp, core=core.addr, fold_label="Mine")
+        _, out = run(exe, CHAT, b"{}\n")
+        check("language: the label of the settings wins", summary_of(out) == "Mine", summary_of(out))
+
+        (tmp / "instruction.md").write_bytes(b"Reply in English.\r\nThe user reads {user_language}.\r\n")
+        time.sleep(1.1)
+        exe = setup(tmp, core=core.addr, instruction_file=str(tmp / "instruction.md"), user_language="German")
+        _, out = run(exe, CHAT, b"{}\n")
+        argv = json.loads(out[0])["argv"]
+        check("instruction: user_language fills the template", argv[:2] == ["--append-system-prompt", "Reply in English.\nThe user reads German."], str(argv[:2]))
+        time.sleep(1.1)
+        exe = setup(tmp, core=core.addr, instruction_file=str(tmp / "instruction.md"))
+        _, out = run(exe, CHAT, b"{}\n")
+        argv = json.loads(out[0])["argv"]
+        check("instruction: without user_language, the core names the language", argv[1] == "Reply in English.\nThe user reads Japanese.", argv[1])
+        core.language_name = ""
+        _, out = run(exe, CHAT, b"{}\n")
+        argv = json.loads(out[0])["argv"]
+        check("instruction: a core without a language name, a neutral phrase", argv[1] == "Reply in English.\nThe user reads the user's language.", argv[1])
+        core.language_name = "Japanese"
+
+    # A question string that stays English keeps its original text.
+    core.untranslated = {"Fruit"}
+    questions = [{"question": "Which fruit?", "header": "Fruit", "multiSelect": False, "options": [{"label": "Apple"}, {"label": "Pear"}]}]
+    lines = [{"type": "control_request", "request_id": "req_1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+              "input": {"questions": questions}, "tool_use_id": "toolu_q", "requires_user_interaction": True}}]
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        env = custom_lines(tmp, lines)
+        out = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env).stdout.split(b"\n")[:-1]
+        shown = json.loads(out[2])["request"]["input"]["questions"][0]
+        check("question: a string that the core did not translate keeps the original",
+              shown["header"] == "Fruit" and shown["question"] == "訳:Which fruit?" and shown["options"][0]["label"] == "訳:Apple", json.dumps(shown, ensure_ascii=False))
+    core.close()
+
+
+if __name__ == "__main__":
+    if not BUILT.exists():
+        sys.exit("not built: run cargo build --release first")
+    for test in (test_translate, test_fold_off_and_status, test_core_down, test_core_not_ready, test_failsafe_and_search, test_reports, test_settings_in_args,
+                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_question, test_language):
+        test()
+    print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
+    sys.exit(1 if FAILS else 0)

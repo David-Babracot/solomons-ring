@@ -1,0 +1,14 @@
+{
+  "name": "solomons-ring-core",
+  "version": "0.13.0",
+  "private": true,
+  "description": "Core service of Solomon's Ring: translates the English replies of coding agents into the user's language on this PC, with PLaMo 3 Translate or any OpenAI-compatible server.",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "start": "node --disable-warning=ExperimentalWarning src/server.ts",
+    "test": "node --disable-warning=ExperimentalWarning --test"
+  }
+}

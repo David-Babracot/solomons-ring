@@ -1,0 +1,11 @@
+{
+  "backend": {
+    "type": "openai-compatible",
+    "baseUrl": "http://127.0.0.1:11434/v1",
+    "model": "qwen3.5:9b",
+    "apiKeyEnv": "SOLOMONS_RING_API_KEY",
+    "maxConcurrency": 2,
+    "timeoutMs": 120000,
+    "extraBody": { "reasoning_effort": "none" }
+  }
+}
