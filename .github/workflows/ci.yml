@@ -14,10 +14,16 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The whole history: the root check below needs every commit.
+          fetch-depth: 0
 
       - uses: actions/setup-python@v5
         with:
           python-version: '3.13'
+
+      - name: The history starts at the published root only
+        run: python -X utf8 tools/privacy_check.py --history
 
       - name: Privacy check of every file
         run: python -X utf8 tools/privacy_check.py

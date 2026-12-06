@@ -21,6 +21,13 @@ Usage:
   python tools/privacy_check.py --staged   the files staged for the next commit (pre-commit hook)
   python tools/privacy_check.py --message <file>   a commit message (commit-msg hook)
   python tools/privacy_check.py --files <path>...  files outside Git (a relay just built)
+  python tools/privacy_check.py --pre-push   (pre-push hook; reads Git's ref lines on stdin)
+  python tools/privacy_check.py --history    every first commit of HEAD is the published root (CI)
+
+The public history starts at the commit in `.github/history-root`; the older development history
+is kept outside the repository. `--pre-push` and `--history` refuse any commit that does not
+descend from that root alone, so the older history can never be pushed, also not through a merge
+or a worktree. `--pre-push` also checks the files and the message of every commit being pushed.
 Exit code 0: clean; 1: findings (printed without the secret values).
 """
 from __future__ import annotations
@@ -122,6 +129,43 @@ def check_file(name: str, data: bytes, words: list[str], findings: list[str]) ->
     check_text(name, data.decode('utf-8', errors='replace'), words, findings)
 
 
+ZERO = '0' * 40
+
+
+def published_root() -> str:
+    """The first commit of the public history (`.github/history-root`)."""
+    path = Path(git('rev-parse', '--show-toplevel').decode().strip()) / '.github' / 'history-root'
+    return path.read_text(encoding='utf-8').split()[0].strip()
+
+
+def check_roots(ref: str, findings: list[str]) -> None:
+    """Every commit of `ref` descends from the published root alone. A commit of the older
+    development history (kept outside this repository) has another root and is refused."""
+    root = published_root()
+    roots = set(git('rev-list', '--max-parents=0', ref).decode().split())
+    if roots != {root}:
+        other = len(roots - {root})
+        findings.append(f'{ref}: history with {other} other first commit(s); only the history from {root[:12]} may be pushed')
+
+
+def check_pre_push(lines: str, words: list[str], findings: list[str]) -> None:
+    """Before a push: the root of every pushed ref, and the files and message of every commit
+    that the remote does not have yet (not only the newest state)."""
+    for line in lines.splitlines():
+        parts = line.split()
+        if len(parts) != 4 or parts[1] == ZERO:
+            continue  # a deleted ref sends no commits
+        local_sha = parts[1]
+        check_roots(local_sha, findings)
+        new = git('rev-list', local_sha, '--not', '--remotes').decode().split()
+        for c in new:
+            message = git('log', '-1', '--format=%B', c).decode('utf-8', errors='replace')
+            check_text(f'message of {c[:12]}', message, words, findings)
+            names = [n for n in git('diff-tree', '--no-commit-id', '-r', '--root', '--name-only', '--diff-filter=ACMR', '-z', c).decode('utf-8').split('\0') if n]
+            for n in names:
+                check_file(f'{c[:12]}:{n}', git('show', f'{c}:{n}'), words, findings)
+
+
 def main(argv: list[str]) -> int:
     words = private_words()
     findings: list[str] = []
@@ -131,6 +175,11 @@ def main(argv: list[str]) -> int:
         # Files that are not in Git yet, for example a relay that a workflow has just built.
         for name in argv[1:]:
             check_file(name, Path(name).read_bytes(), words, findings)
+    elif argv[:1] == ['--pre-push']:
+        check_pre_push(sys.stdin.read(), words, findings)
+    elif argv[:1] == ['--history']:
+        # CI, with the full history: every root of HEAD must be the published root.
+        check_roots('HEAD', findings)
     else:
         for name, data in files(staged=argv[:1] == ['--staged']):
             check_file(name, data, words, findings)

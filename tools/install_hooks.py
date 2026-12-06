@@ -1,5 +1,6 @@
-"""Installs the Git hooks of this repository: the privacy check before each commit and on each
-commit message (tools/privacy_check.py), and sets the repository's own author to GitHub's noreply
+"""Installs the Git hooks of this repository: the privacy check before each commit, on each
+commit message, and before each push (the history must start at `.github/history-root`, and every
+pushed commit is checked; tools/privacy_check.py), and sets the repository's own author to GitHub's noreply
 address of the publishing account, so no other address on this PC can reach a commit.
 
 Usage: uv run python -X utf8 tools/install_hooks.py [--author "<name>" "<noreply address>"]
@@ -19,6 +20,8 @@ PY = 'uv run --no-project python -X utf8' if shutil.which('uv') else 'python -X 
 HOOK = {
     'pre-commit': f'#!/bin/sh\n# Installed by tools/install_hooks.py\nexec {PY} tools/privacy_check.py --staged\n',
     'commit-msg': f'#!/bin/sh\n# Installed by tools/install_hooks.py\nexec {PY} tools/privacy_check.py --message "$1"\n',
+    # Git passes the pushed refs on stdin: the root of each, and every new commit, are checked.
+    'pre-push': f'#!/bin/sh\n# Installed by tools/install_hooks.py\nexec {PY} tools/privacy_check.py --pre-push\n',
 }
 
 
