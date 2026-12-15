@@ -17,7 +17,8 @@
 //!
 //! Settings live in `solomons-ring-relay.cfg` beside the executable (the plugin worker writes it),
 //! and then in `solomons-ring-relay.user.cfg` (the user's own lines, never touched by the plugin).
-//! The files are read at the start and again when one changes (checked at each `assistant` line).
+//! The files are read at the start and again when one changes (checked at the start of a reply, at
+//! each `assistant` line and at a question card).
 //!
 //! Fail-safe (PLAN-plugin.md step 4): without `solomons-ring-relay.cfg`, or when the core does not
 //! answer at the start of a chat, or (relay 0.7.0, core 0.12.0) when the core says that its
@@ -46,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -59,6 +60,10 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 const VERSION_FLAG: &str = "--solomons-ring-relay-version";
 /// Prints, as JSON, the Claude Code that the relay would start (for the setup panel).
 const FIND_FLAG: &str = "--solomons-ring-find-claude";
+/// Set for the program that the relay starts: `<process id of the relay>:<relays in a row>`.
+const CHAIN_ENV: &str = "SOLOMONS_RING_RELAY_CHAIN";
+/// A relay may start one other relay (a copy named `claude.exe`), never a third one in a row.
+const MAX_CHAIN: u32 = 2;
 
 // ---------------------------------------------------------------------------------------------
 // Win32: a job object ties `claude` to the relay, so `claude` never survives the relay.
@@ -114,6 +119,65 @@ unsafe extern "system" {
     fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
     fn GetStdHandle(which: u32) -> Handle;
     fn SetHandleInformation(handle: Handle, mask: u32, flags: u32) -> i32;
+    fn CreateToolhelp32Snapshot(flags: u32, process: u32) -> Handle;
+    fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+    fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry) -> i32;
+    fn CloseHandle(handle: Handle) -> i32;
+}
+
+const TH32CS_SNAPPROCESS: u32 = 0x2;
+
+/// PROCESSENTRY32W.
+#[repr(C)]
+struct ProcessEntry {
+    size: u32,
+    usage: u32,
+    pid: u32,
+    heap: usize,
+    module: u32,
+    threads: u32,
+    parent: u32,
+    priority: i32,
+    flags: u32,
+    name: [u16; 260],
+}
+
+/// The process that started this one, or None when Windows does not say.
+fn parent_pid() -> Option<u32> {
+    let me = std::process::id();
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snapshot as isize == -1 {
+            return None;
+        }
+        let mut entry: ProcessEntry = std::mem::zeroed();
+        entry.size = size_of::<ProcessEntry>() as u32;
+        let mut parent = None;
+        let mut more = Process32FirstW(snapshot, &mut entry) != 0;
+        while more {
+            if entry.pid == me {
+                parent = Some(entry.parent);
+                break;
+            }
+            more = Process32NextW(snapshot, &mut entry) != 0;
+        }
+        CloseHandle(snapshot);
+        parent
+    }
+}
+
+/// How many relays started each other directly before this one. Copies of the relay that name each
+/// other as `claude` would start processes without end. The variable also reaches everything that
+/// Claude itself starts, so it counts only when its process is this relay's own parent: a relay
+/// that a tool of a chat starts begins at 0.
+fn relays_before() -> u32 {
+    let Some((pid, count)) = env::var(CHAIN_ENV).ok().and_then(|v| {
+        let (pid, count) = v.split_once(':')?;
+        Some((pid.parse::<u32>().ok()?, count.parse::<u32>().ok()?))
+    }) else {
+        return 0;
+    };
+    if parent_pid() == Some(pid) { count } else { 0 }
 }
 
 const STD_INPUT_HANDLE: u32 = -10i32 as u32;
@@ -303,6 +367,7 @@ impl Config {
             return false;
         }
         *self = Config::load(path);
+        use_token_file(self);
         true
     }
 }
@@ -310,6 +375,17 @@ impl Config {
 // ---------------------------------------------------------------------------------------------
 // Log: events and timings, never conversation text.
 // ---------------------------------------------------------------------------------------------
+
+/// A larger log is put aside as `relay.log.1` when a relay starts; one old part is kept.
+const MAX_LOG: u64 = 5 * 1024 * 1024;
+
+/// Other relays that run keep writing to the file that they opened, now `relay.log.1`. When the
+/// rename fails, the log only goes on growing until the next start.
+fn rotate_log(path: &Path) {
+    if fs::metadata(path).is_ok_and(|m| m.len() > MAX_LOG) {
+        let _ = fs::rename(path, path.with_file_name("relay.log.1"));
+    }
+}
 
 #[derive(Clone)]
 struct Log {
@@ -327,6 +403,7 @@ impl Log {
             let dir = cfg.log_dir.as_ref()?;
             fs::create_dir_all(dir).ok()?;
             let path = dir.join("relay.log");
+            rotate_log(&path);
             let file = OpenOptions::new().create(true).append(true).open(path).ok()?;
             Some(Arc::new(Mutex::new(file)))
         })();
@@ -446,14 +523,19 @@ fn addr_of(core: &str) -> Option<SocketAddr> {
     core.to_socket_addrs().ok()?.find(|a| a.ip().is_loopback())
 }
 
-/// The core's token file, set once at the start. The token is read at each request: the core
-/// makes a new one at each start (step 2).
-static TOKEN_FILE: OnceLock<PathBuf> = OnceLock::new();
+/// The core's token file, from the current settings (also after a reload). The token is read at
+/// each request: the core makes a new one at each start (step 2).
+static TOKEN_FILE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+fn use_token_file(cfg: &Config) {
+    if let Ok(mut file) = TOKEN_FILE.lock() {
+        file.clone_from(&cfg.core_token_file);
+    }
+}
 
 fn auth_header() -> String {
-    TOKEN_FILE
-        .get()
-        .and_then(|p| fs::read_to_string(p).ok())
+    let file = TOKEN_FILE.lock().ok().and_then(|f| f.clone());
+    file.and_then(|p| fs::read_to_string(p).ok())
         .map(|t| t.trim().to_owned())
         .filter(|t| !t.is_empty() && t.bytes().all(|b| b.is_ascii_alphanumeric()))
         .map(|t| format!("Authorization: Bearer {t}\r\n"))
@@ -1024,6 +1106,54 @@ struct AskQuestionMap {
     id_en: String,
     /// Option labels: translated -> original.
     labels: Vec<(String, String)>,
+    /// Original label -> original description, for answers of the form `label — description`.
+    descriptions: Vec<(String, String)>,
+}
+
+/// Orca 1.4.307 and later send a picked option as `label — description`, at most 1 KiB
+/// (Orca's `optionAnswerWithDescription`); an option without a description sends the label alone.
+const OPTION_ANSWER_MAX_BYTES: usize = 1024;
+const DESCRIPTION_SEPARATOR: &str = " — ";
+
+/// The answer that Orca would send for this option of the original card.
+fn option_answer(label: &str, description: Option<&str>) -> String {
+    let detail = description.map(str::trim).unwrap_or_default();
+    if detail.is_empty() {
+        return label.to_owned();
+    }
+    let prefix = format!("{label}{DESCRIPTION_SEPARATOR}");
+    let full = format!("{prefix}{detail}");
+    if full.len() <= OPTION_ANSWER_MAX_BYTES {
+        return full;
+    }
+    // A label that alone fills the budget is sent whole, as Orca does.
+    let room = OPTION_ANSWER_MAX_BYTES.saturating_sub(prefix.len() + "…".len());
+    if room == 0 {
+        return label.to_owned();
+    }
+    let mut end = room.min(detail.len());
+    while !detail.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{prefix}{}…", &detail[..end])
+}
+
+/// One answer string of Orca, for the translated card, in the words of the original card.
+fn map_option_answer(text: &str, m: &AskQuestionMap) -> String {
+    if let Some((_, en)) = m.labels.iter().find(|(ja, _)| ja == text) {
+        return en.clone();
+    }
+    // `label — description`: the longest translated label that starts the answer wins.
+    let picked = m
+        .labels
+        .iter()
+        .filter(|(ja, _)| !ja.is_empty() && text.strip_prefix(ja.as_str()).is_some_and(|rest| rest.starts_with(DESCRIPTION_SEPARATOR)))
+        .max_by_key(|(ja, _)| ja.len());
+    match picked {
+        Some((_, en)) => option_answer(en, m.descriptions.iter().find(|(l, _)| l == en).map(|(_, d)| d.as_str())),
+        // Text that the person typed (Other) stays as it is.
+        None => text.to_owned(),
+    }
 }
 
 struct AskEntry {
@@ -1157,7 +1287,12 @@ fn translate_ask(input: &Value, cfg: &Config, shared: &Shared, ticket: &mut u64,
             }
             labels = en_labels.iter().map(|en| (en.clone(), en.clone())).collect();
         }
-        maps.push(AskQuestionMap { id_ja, id_en, labels });
+        let descriptions = options
+            .iter()
+            .zip(&en_labels)
+            .filter_map(|(o, en)| Some((en.clone(), o.get("description")?.as_str()?.to_owned())))
+            .collect();
+        maps.push(AskQuestionMap { id_ja, id_en, labels, descriptions });
     }
     log.note(&format!("question translated strings={} ms={}", fields.len(), t0.elapsed().as_millis()));
     Some(AskEntry { original: input.clone(), translated, questions: maps })
@@ -1178,7 +1313,7 @@ fn map_answer_back(updated: &mut Value, entry: &AskEntry) -> bool {
                 continue;
             };
             let label = |v: Value| match v {
-                Value::String(t) => Value::String(m.labels.iter().find(|(ja, _)| *ja == t).map(|(_, en)| en.clone()).unwrap_or(t)),
+                Value::String(t) => Value::String(map_option_answer(&t, m)),
                 other => other,
             };
             let value = match value {
@@ -1227,11 +1362,11 @@ fn map_answer_line(line: &[u8], asks: &AskStore, log: &Log) -> Option<Vec<u8>> {
 // ---------------------------------------------------------------------------------------------
 
 /// Terminal sessions, `--version`, short runs: the same arguments, the same console.
-fn run_direct(claude: &Path, prefix: &[OsString], args: &[OsString], log: &Log) -> i32 {
+fn run_direct(claude: &Path, prefix: &[OsString], args: &[OsString], chain: &str, log: &Log) -> i32 {
     unsafe {
         SetConsoleCtrlHandler(Some(ignore_ctrl), 1);
     }
-    match Command::new(claude).args(prefix).args(args).status() {
+    match Command::new(claude).args(prefix).args(args).env(CHAIN_ENV, chain).status() {
         Ok(status) => status.code().unwrap_or(1),
         Err(error) => {
             log.note(&format!("cannot start claude: {error}"));
@@ -1241,12 +1376,17 @@ fn run_direct(claude: &Path, prefix: &[OsString], args: &[OsString], log: &Log) 
     }
 }
 
-fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut cfg: Config, cfg_path: &Path, log: &Log) -> i32 {
+#[allow(clippy::too_many_arguments)]
+fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut cfg: Config, cfg_path: &Path, before: u32, chain: &str, log: &Log) -> i32 {
     // The path that the reports name: the script of a shim, else the program.
     let claude_path = launch.prefix.first().map(PathBuf::from).unwrap_or_else(|| launch.program.clone());
     // A chat, not a discovery run with `-p`.
     let chat = !is_print_run(&args);
     let mut active = chat && !cfg.plain;
+    if active && before > 0 {
+        log.note("started by another relay, which translates: this one changes nothing");
+        active = false;
+    }
     if active && !cfg.found {
         log.note(&format!("no {CFG_NAME}: this chat runs unchanged"));
         active = false;
@@ -1284,6 +1424,7 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
     let mut child = match Command::new(&launch.program)
         .args(prefix)
         .args(&args)
+        .env(CHAIN_ENV, chain)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -1393,6 +1534,16 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
         }
         let mut replaced: Option<Vec<u8>> = None;
         let kind = if line.first() == Some(&b'{') { top_type(&line) } else { None };
+        // Changed settings count from the next reply or question card on: at its first stream
+        // event (so `prefetch` and `plain` apply to the whole reply), not at every small piece.
+        if active
+            && (kind == Some(b"assistant".as_slice())
+                || (kind == Some(b"stream_event".as_slice()) && contains(&line, b"\"message_start\""))
+                || (kind == Some(b"control_request".as_slice()) && contains(&line, b"\"AskUserQuestion\"")))
+            && cfg.refresh(cfg_path)
+        {
+            log.note(&format!("settings reloaded: plain={} fold={} deadline_ms={}", cfg.plain, cfg.fold, cfg.deadline_ms));
+        }
         if active && kind == Some(b"stream_event".as_slice()) {
             if let Some(tx) = &prefetcher
                 && cfg.prefetch
@@ -1405,9 +1556,6 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
                 let _ = tx.send((session, index, text));
             }
         } else if active && kind == Some(b"assistant".as_slice()) {
-            if cfg.refresh(cfg_path) {
-                log.note(&format!("settings reloaded: plain={} fold={} deadline_ms={}", cfg.plain, cfg.fold, cfg.deadline_ms));
-            }
             if !cfg.plain {
                 replaced = translate_line(&line, &cfg, &shared, &mut ticket, &core_ready, &asks, &reporter, log);
             }
@@ -1648,9 +1796,7 @@ fn main() {
     let exe = env::current_exe().unwrap_or_default();
     let cfg_path = exe.with_file_name(CFG_NAME);
     let cfg = Config::load(&cfg_path);
-    if let Some(file) = &cfg.core_token_file {
-        let _ = TOKEN_FILE.set(file.clone());
-    }
+    use_token_file(&cfg);
     let filter = is_stream_json(&args);
     let log = Log::open(&cfg);
 
@@ -1682,14 +1828,26 @@ fn main() {
         eprintln!("solomons-ring-relay: 'claude' in {} points to the relay itself", cfg_path.display());
         std::process::exit(127);
     }
+    let before = relays_before();
+    if before >= MAX_CHAIN {
+        log.note("relay loop: copies of the relay start each other as claude: stopped");
+        eprintln!(
+            "solomons-ring-relay: copies of the relay start each other as Claude Code ({} would start {}). Set 'claude = <path of the real claude.exe>' in {}, or remove the copy named claude.exe",
+            exe.display(),
+            launch.program.display(),
+            user_cfg_path(&cfg_path).display()
+        );
+        std::process::exit(127);
+    }
+    let chain = format!("{}:{}", std::process::id(), before + 1);
     // The shim's script comes first, then the settings' own arguments, then the chat's.
     let mut prefix = launch.prefix.clone();
     prefix.extend(cfg.claude_args.iter().cloned());
 
     let code = if filter {
-        run_filter(&launch, &prefix, args, cfg, &cfg_path, &log)
+        run_filter(&launch, &prefix, args, cfg, &cfg_path, before, &chain, &log)
     } else {
-        run_direct(&launch.program, &prefix, &args, &log)
+        run_direct(&launch.program, &prefix, &args, &chain, &log)
     };
     std::process::exit(code);
 }

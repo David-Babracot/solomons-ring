@@ -476,6 +476,113 @@ def test_prefetch() -> None:
     core.close()
 
 
+def test_reload() -> None:
+    """Changed settings count from the first stream event of a reply and from a question card on,
+    and a changed token file is used (before 0.8.1 only an `assistant` line reloaded them)."""
+    core = FakeCore()
+    def ev(event: dict) -> dict:
+        return {"type": "stream_event", "event": event, "session_id": "s1", "parent_tool_use_id": None}
+    stream = [
+        ev({"type": "message_start", "message": {}}),
+        ev({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        ev({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Para one.\n\nTail"}}),
+    ]
+    questions = [{"question": "Which fruit?", "header": "Fruit", "multiSelect": False, "options": [{"label": "Apple"}, {"label": "Pear"}]}]
+    card = [{"type": "control_request", "request_id": "req_1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+             "input": {"questions": questions}, "tool_use_id": "toolu_q", "requires_user_interaction": True}}]
+    for name, lines in (("stream", stream), ("card", card)):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            exe = setup(tmp, core=core.addr, prefetch="off", questions="off")
+            p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=custom_lines(tmp, lines))
+            assert p.stdin and p.stdout
+            p.stdout.readline()
+            # The chat runs; now the user's file changes the settings.
+            (tmp / "other.token").write_text("other789", encoding="utf-8")
+            (tmp / "solomons-ring-relay.user.cfg").write_text(f"prefetch = on\nquestions = on\ncore_token_file = {tmp / 'other.token'}\n", encoding="utf-8")
+            core.prefetches.clear()
+            core.requests.clear()
+            core.auth.clear()
+            p.stdin.write(b'{"type":"system"}\n')
+            p.stdin.flush()
+            out = [p.stdout.readline() for _ in range(1 + len(lines))]
+            until = time.time() + 5
+            while name == "stream" and not core.prefetches and time.time() < until:
+                time.sleep(0.05)
+            p.stdin.close()
+            p.wait(timeout=30)
+            if name == "stream":
+                check("reload: the first stream event reloads the settings", [r["text"] for r in core.prefetches] == ["Para one.\n\n"], repr(core.prefetches))
+            else:
+                check("reload: a question card reloads the settings", len(core.requests) == 1 and "訳:Which fruit?".encode() in out[-1], repr(out[-1][:200]))
+            check(f"reload: the token file of the new settings is used ({name})", bool(core.auth) and set(core.auth) == {"Bearer other789"}, str(core.auth))
+    core.close()
+
+
+def test_chain() -> None:
+    """Copies of the relay that name each other as claude stop instead of starting without end."""
+    core = FakeCore()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        tmp = Path(d)
+        exes = []
+        for name in ("a", "b"):
+            (tmp / name).mkdir()
+            exes.append(setup(tmp / name, core=core.addr))
+        a, b = exes
+        user = "solomons-ring-relay.user.cfg"
+        (a.parent / user).write_text(f"claude = {b}\n", encoding="utf-8")
+
+        # One copy in between: the chat runs, and only the first relay translates.
+        code, out = run(a, CHAT, b'{"type":"user"}\n')
+        text = json.loads(out[2 + MAIN_TEXT_INDEX])["message"]["content"][0]["text"] if len(out) > 2 + MAIN_TEXT_INDEX else ""
+        check("chain: a relay behind a relay changes nothing, the chat is translated once",
+              code == 7 and len(core.requests) == 1 and text.count("<details>") == 1, f"{code} {len(core.requests)} {text[:80]!r}")
+
+        # A relay that a tool inside a chat starts: the variable is inherited, its process is not the parent.
+        core.requests.clear()
+        env = dict(os.environ, SOLOMONS_RING_RELAY_CHAIN=f"{os.getpid() + 1}:9")
+        p = subprocess.run([str(b), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        check("chain: a relay started by a tool of a chat works as usual", p.returncode == 7 and len(core.requests) == 1, f"{p.returncode} {p.stderr[-200:]!r}")
+        for bad in ("", "x", "1:", "99999999999:1"):
+            p = subprocess.run([str(b), "--version"], input=b"", capture_output=True, timeout=60, env=dict(os.environ, SOLOMONS_RING_RELAY_CHAIN=bad))
+            check(f"chain: a broken value is ignored ({bad!r})", p.returncode == 7, f"{p.returncode} {p.stderr[-200:]!r}")
+
+        # The loop: a starts b, b starts a.
+        (b.parent / user).write_text(f"claude = {a}\n", encoding="utf-8")
+        for name, args in (("terminal", ["--version"]), ("chat", CHAT)):
+            t0 = time.perf_counter()
+            p = subprocess.run([str(a), *args], input=b"", capture_output=True, timeout=60)
+            took = time.perf_counter() - t0
+            check(f"chain: a loop stops with a clear message ({name})",
+                  p.returncode == 127 and p.stderr.count(b"copies of the relay start each other") == 1 and took < 10, f"{p.returncode} {took:.1f}s {p.stderr[-300:]!r}")
+    core.close()
+
+
+def test_log_rotation() -> None:
+    core = FakeCore()
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr, log="on", log_dir=str(tmp))
+        log, old = tmp / "relay.log", tmp / "relay.log.1"
+        log.write_bytes(b"small\n")
+        run(exe, CHAT, b"{}\n")
+        check("log: a small log goes on", log.read_bytes().startswith(b"small\n") and not old.exists())
+        old.write_bytes(b"older\n")
+        big = b"x" * (5 * 1024 * 1024) + b"\n"
+        log.write_bytes(big)
+        # Another relay still has the log open, as chats do.
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert p.stdin and p.stdout
+        p.stdout.readline()
+        check("log: a large log is put aside, one old part is kept", old.read_bytes().startswith(big) and 0 < log.stat().st_size < 10_000)
+        log.write_bytes(big)
+        code, _ = run(exe, CHAT, b"{}\n")
+        check("log: rotation works while another relay has the log open", code == 7 and log.stat().st_size < 10_000, str(log.stat().st_size))
+        p.stdin.close()
+        p.wait(timeout=30)
+    core.close()
+
+
 def test_question() -> None:
     core = FakeCore()
     questions = [
@@ -546,6 +653,71 @@ def test_question() -> None:
     core.close()
 
 
+def option_answer(label: str, description: str | None) -> str:
+    """Orca's `optionAnswerWithDescription` (1.4.307): `label — description`, at most 1 KiB."""
+    detail = (description or "").strip()
+    if not detail:
+        return label
+    prefix = f"{label} — "
+    full = prefix + detail
+    if len(full.encode()) <= 1024:
+        return full
+    room = 1024 - len(f"{prefix}…".encode())
+    return f"{prefix}{detail.encode()[:room].decode(errors='ignore')}…" if room > 0 else label
+
+
+def test_question_descriptions() -> None:
+    """Orca 1.4.307 and later send a picked option as `label — description` (Orca PR #63674)."""
+    core = FakeCore()
+    long_text = "Long words here. " * 80  # over 1 KiB: Orca cuts it and ends it with "…"
+    questions = [
+        {"question": "Which fruit?", "header": "Fruit", "multiSelect": False,
+         "options": [{"label": "Apple", "description": "Crisp."}, {"label": "Banana (Recommended)", "description": "Sweet."}]},
+        {"question": "Which colors?", "header": "Colors", "multiSelect": True,
+         "options": [{"label": "Red", "description": "Like fire."}, {"label": "Blue"}, {"label": "Long", "description": long_text}]},
+    ]
+    lines = [
+        {"type": "control_request", "request_id": "req_d", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+         "input": {"questions": questions}, "tool_use_id": "toolu_d", "requires_user_interaction": True}},
+    ]
+    with tempfile.TemporaryDirectory() as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        env = custom_lines(tmp, lines)
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env)
+        assert p.stdin and p.stdout
+        p.stdout.readline()
+        p.stdin.write(b'{"type":"user"}\n')
+        p.stdin.flush()
+        p.stdout.readline()  # echo
+        shown = json.loads(p.stdout.readline())["request"]["input"]["questions"]
+        long_ja = shown[1]["options"][2]["description"]
+        check("descriptions: the card is translated", shown[0]["options"][1] == {"label": "訳:Banana (Recommended)", "description": "訳:Sweet."},
+              json.dumps(shown[0], ensure_ascii=False)[:200])
+        # What Orca sends for the translated card: built with Orca's own rule.
+        answers = {
+            "訳:Which fruit?": option_answer("訳:Banana (Recommended)", "訳:Sweet."),
+            "訳:Which colors?": [option_answer("訳:Red", "訳:Like fire."), "訳:Blue", option_answer("訳:Long", long_ja), "赤 — 自分で書いた答え"],
+        }
+        answer = {"type": "control_response", "response": {"subtype": "success", "request_id": "req_d", "response": {
+            "behavior": "allow", "toolUseID": "toolu_d", "updatedInput": {"questions": shown, "answers": answers}}}}
+        p.stdin.write((json.dumps(answer, ensure_ascii=False) + "\n").encode())
+        p.stdin.flush()
+        got = json.loads(json.loads(p.stdout.readline())["line"])["response"]["response"]["updatedInput"]
+        want = {
+            "Which fruit?": "Banana (Recommended) — Sweet.",
+            "Which colors?": ["Red — Like fire.", "Blue", option_answer("Long", long_text), "赤 — 自分で書いた答え"],
+        }
+        check("descriptions: `label — description` goes back in English, a label without a description alone, typed text kept",
+              got["answers"] == want, json.dumps(got["answers"], ensure_ascii=False)[:300])
+        check("descriptions: the English long description is cut at 1 KiB like Orca does",
+              len(got["answers"]["Which colors?"][2].encode()) <= 1024 and got["answers"]["Which colors?"][2].endswith("…"))
+        check("descriptions: claude reads its own English card", got["questions"] == questions)
+        p.stdin.close()
+        p.wait(timeout=30)
+    core.close()
+
+
 def summary_of(out: list[bytes]) -> str:
     text = json.loads(out[2 + MAIN_TEXT_INDEX])["message"]["content"][0]["text"]
     m = re.search(r"<summary>(.*?)</summary>", text)
@@ -605,7 +777,7 @@ if __name__ == "__main__":
     if not BUILT.exists():
         sys.exit("not built: run cargo build --release first")
     for test in (test_translate, test_fold_off_and_status, test_core_down, test_core_not_ready, test_failsafe_and_search, test_reports, test_settings_in_args,
-                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_question, test_language):
+                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_reload, test_chain, test_log_rotation, test_question, test_question_descriptions, test_language):
         test()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)
