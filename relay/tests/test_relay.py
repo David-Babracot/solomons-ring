@@ -497,6 +497,11 @@ def test_reload() -> None:
             p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=custom_lines(tmp, lines))
             assert p.stdin and p.stdout
             p.stdout.readline()
+            # The report of the chat start comes from a thread, with the old token: wait for it.
+            until = time.time() + 10
+            while not core.reports and time.time() < until:
+                time.sleep(0.02)
+            core.reports.clear()
             # The chat runs; now the user's file changes the settings.
             (tmp / "other.token").write_text("other789", encoding="utf-8")
             (tmp / "solomons-ring-relay.user.cfg").write_text(f"prefetch = on\nquestions = on\ncore_token_file = {tmp / 'other.token'}\n", encoding="utf-8")
