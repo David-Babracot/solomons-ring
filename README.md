@@ -1,5 +1,7 @@
 # Solomon's Ring
 
+<img src="assets/icon-256.png" width="128" height="128" alt="Logo of Solomon's Ring">
+
 Read the English replies of Claude Code in your own language, inside [Orca](https://orca.dev), translated by a translator that you choose. Claude keeps working in English, so the translation adds no tokens to your conversation.
 
 An Orca plugin for Windows. License: MIT.
@@ -52,11 +54,12 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 
 ## Privacy
 
-- **On your PC**: the translation service, its cache of translations (`%LOCALAPPDATA%\solomons-ring\core.sqlite`) and its logs (events and numbers, never conversation text). **Clear the stored translations** removes the cached text from the disk.
+- **On your PC**: the translation service, its cache of translations with their English text (`%LOCALAPPDATA%\solomons-ring\core.sqlite`) and its logs (events and numbers, never conversation text). **Clear the stored translations** removes the cached text from the disk.
 - **Your translator** receives the text of Claude's replies. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
 - **API keys** stay in Orca's encrypted secrets, never in a file.
 - **Project dictionaries** (`.solomons-ring/glossary.txt` in a project) are used only for folders listed in `trustedProjects` in the settings, because their lines go into the translator's prompt.
-- **Diagnostics** (for a bug report) hold versions, the known settings without secrets, and recent events; they hold paths of your PC, never conversation text.
+- **Your own dictionary** (`%LOCALAPPDATA%\solomons-ring\glossary.<language>.txt`, for example `glossary.ja.txt`) is used in every chat; put the names of your own tools and projects there, one per line (`MyTool = MyTool` keeps a name unchanged). Its lines also go into the translator's prompt.
+- **Diagnostics** (for a bug report: Manage › If something does not work, then "Report a problem on GitHub") hold versions, the known settings without secrets, and recent events; never conversation text, and your user folder is shown as `%USERPROFILE%`.
 
 ## Remove
 
@@ -67,7 +70,7 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 ## Limits
 
 - Windows only so far.
-- Chat translation works in Claude chats; while the relay is set, Claude in Orca's terminals gets no MCP servers from Orca. The document tool works for every agent.
+- In this version, chat translation works in Claude chats (other agents are a goal for later versions); terminals do not use the relay: for a new Claude terminal, the plugin starts Claude directly (Orca's hook `agent.launch.before`), so it gets Orca's MCP servers; a terminal session that Orca resumes still starts through the relay and gets no MCP servers from Orca. To do this, the plugin sees the command line of every agent that Orca starts in a terminal; it changes only Claude's, and only the relay's path in it. The document tool works for every agent.
 - The relay reads Claude Code's output format. When Claude Code changes it, replies stay English and the panel shows a warning; look for an update of the plugin.
 
 ## Check the relay program
