@@ -138,6 +138,36 @@ test('markdown: the long split never loses text (review of 2026-12-06)', () => {
   assert.equal(splitLong('word '.repeat(100).trim(), 50).length, 1);
 });
 
+test('glossary: the user file wins over the common one, the project over both; no trust needed (2026-12-14)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sr-'));
+  const common = join(dir, 'common.txt');
+  const user = join(dir, 'glossary.ja.txt');
+  writeFileSync(common, 'session = セッション\nworker = ワーカー\n');
+  writeFileSync(user, 'context: The user writes tools named Argus.\nArgus = Argus\nworker = 作業者\n');
+  const proj = join(dir, 'proj');
+  mkdirSync(join(proj, '.solomons-ring'), { recursive: true });
+  writeFileSync(join(proj, '.solomons-ring', 'glossary.txt'), 'context: A tool for orders.\nworker = 担当者\n');
+  const byEn = (g: ReturnType<typeof glossaryFor>) => Object.fromEntries(g.entries.map((e) => [e.en, e.target]));
+  // No project trusted: common and user file.
+  const g = glossaryFor([common, user], proj, 'ja', []);
+  assert.deepEqual(byEn(g), { session: 'セッション', worker: '作業者', Argus: 'Argus' });
+  assert.equal(g.context, 'The user writes tools named Argus.');
+  assert.deepEqual(g.files, [common, user]);
+  // The project trusted: it wins, and both contexts are kept.
+  const t = glossaryFor([common, user], proj, 'ja', [proj]);
+  assert.equal(byEn(t).worker, '担当者');
+  assert.equal(t.context, 'The user writes tools named Argus. A tool for orders.');
+  // A missing user file or an empty path is skipped.
+  assert.deepEqual(byEn(glossaryFor([common, join(dir, 'none.txt'), ''], undefined, 'ja')), { session: 'セッション', worker: 'ワーカー' });
+});
+
+test('config: the user glossary is glossary.<language>.txt in the data folder', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sr-'));
+  assert.equal(loadConfig({ SOLOMONS_RING_DATA: dir }).userGlossary, join(dir, 'glossary.ja.txt'));
+  assert.equal(loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_LANGUAGE: 'de' }).userGlossary, join(dir, 'glossary.de.txt'));
+  assert.equal(loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_USER_GLOSSARY: join(dir, 'x.txt') }).userGlossary, join(dir, 'x.txt'));
+});
+
 test('glossary: parse, project wins, selection with plurals', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sr-'));
   const common = join(dir, 'common.txt');
@@ -156,6 +186,18 @@ test('glossary: parse, project wins, selection with plurals', () => {
   ]);
   assert.deepEqual(select(g.entries, 'orcas'), [{ en: 'Orca', target: 'Orca' }]);
   assert.deepEqual(select(g.entries, 'sessionless'), []);
+  // "es" only after s, x, z, ch and sh: "mod" does not match "modes" (Argus, 2026-12-09).
+  const plurals = [
+    { en: 'mod', target: 'mod' },
+    { en: 'box', target: '箱' },
+    { en: 'branch', target: 'ブランチ' },
+  ];
+  assert.deepEqual(select(plurals, 'mutate modes'), []);
+  assert.deepEqual(select(plurals, 'two mods'), [{ en: 'mod', target: 'mod' }]);
+  assert.deepEqual(select(plurals, 'boxes and branches'), [
+    { en: 'box', target: '箱' },
+    { en: 'branch', target: 'ブランチ' },
+  ]);
   assert.deepEqual(parseGlossary('C# = C#  # a note').entries, [{ en: 'C#', target: 'C#' }]);
 });
 
@@ -223,7 +265,7 @@ function fake(delayMs = 0, calls: string[] = []) {
 function engine(t: ReturnType<typeof fake>) {
   const dir = mkdtempSync(join(tmpdir(), 'sr-'));
   writeFileSync(join(dir, 'g.txt'), '');
-  const cfg = { ...config, commonGlossary: join(dir, 'g.txt') };
+  const cfg = { ...config, commonGlossary: join(dir, 'g.txt'), userGlossary: join(dir, 'missing-user.txt') };
   return new Engine(cfg, new Store(':memory:'), t, () => {});
 }
 
@@ -254,7 +296,7 @@ test('engine: failed check stays English with the mark, after one retry', async 
 
 test('engine: a back end with one attempt is asked once', async () => {
   const t = { ...fake(), attempts: (form: 'polite' | 'plain') => [form] };
-  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), t, () => {});
+  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), t, () => {});
   await e.translate({ text: 'FAIL here.' });
   assert.equal(t.calls.length, 1);
 });
@@ -267,7 +309,7 @@ test('cache key: back end, language and prompt version are part of it', async ()
   assert.notEqual(cacheKey({ ...base, backend: 'openai-compatible|m|chat-1' }), k);
   // Two back ends do not share translations through the engine either.
   const store = new Store(':memory:');
-  const cfg = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') };
+  const cfg = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') };
   const a = fake();
   await new Engine(cfg, store, a, () => {}).translate({ text: 'Hello.' });
   const b = { ...fake(), cacheId: 'other|model|p1' };
@@ -367,7 +409,7 @@ test('engine: newest request first', async () => {
 
 test('engine: unavailable translator gives the original text', async () => {
   const e = new Engine(
-    { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') },
+    { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') },
     new Store(':memory:'),
     { ...fake(), translate: async () => Promise.reject(new Error('down')) },
     () => {},
@@ -396,11 +438,11 @@ test('engine: a waited piece goes before prefetched pieces; prefetched pieces su
   const e = engine(t);
   e.prefetch({ text: 'P1.\n\nP2.\n\nP3.', session: 'a' });
   await new Promise((r) => setTimeout(r, 10));
-  // P1 runs now. W1 is waited for, so it goes before P2 and P3.
-  const w = await e.translate({ text: 'W1.\n\nP3.', session: 'b', deadlineMs: 100 });
+  // P1 runs now. W1 is waited for, so it goes before P2 and P3; W2 starts but is cancelled at the deadline.
+  const w = await e.translate({ text: 'W1.\n\nW2.', session: 'b', deadlineMs: 90 });
   assert.equal(w.status, 'partial');
   await new Promise((r) => setTimeout(r, 200));
-  assert.deepEqual(t.calls, ['P1.', 'W1.', 'P3.', 'P2.']);
+  assert.deepEqual(t.calls, ['P1.', 'W1.', 'W2.', 'P2.', 'P3.']);
   assert.equal(e.queueLength, 0);
 });
 

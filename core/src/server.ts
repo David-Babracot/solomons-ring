@@ -10,7 +10,8 @@ import { appendFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startCore } from './app.ts';
-import { config, LAST_GOOD_SETTINGS } from './config.ts';
+import { config, CORE_DIR, LAST_GOOD_SETTINGS } from './config.ts';
+import { rotateLog } from './log-file.ts';
 
 if (process.argv.includes('--detach')) {
   const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', fileURLToPath(import.meta.url)], {
@@ -28,6 +29,7 @@ const logFile = join(config.dataDir, 'core.log');
 /** The log holds events and numbers only, never reply text. */
 function log(msg: string): void {
   try {
+    rotateLog(logFile);
     appendFileSync(logFile, `${new Date().toISOString()} ${msg}\n`);
   } catch {
     // The log is optional.
@@ -48,6 +50,8 @@ const core = await startCore(config, {
   log,
   ownerPid: Number.isInteger(owner) && owner > 0 ? owner : undefined,
   onExit: (code) => process.exit(code),
+  // A development tool, off without this file (shadow.ts).
+  shadowFile: join(CORE_DIR, 'shadow.local.json'),
 }).catch(() => undefined);
 
 if (core) {

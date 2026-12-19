@@ -193,6 +193,39 @@ export function slots(lines: Line[]): Slot[] {
   return lines.flatMap((l) => l.filter((p): p is Slot => typeof p !== 'string'));
 }
 
+/** At most this much of the text before a slot goes to the translator. */
+const BEFORE_MAX = 300;
+
+/** The end of a text, cut at the start of a sentence or else of a word. */
+export function tail(text: string, max = BEFORE_MAX): string {
+  const t = text.trim();
+  if (t.length <= max) return t;
+  const end = t.slice(-max);
+  const at = /[.!?]["')\]]*\s+(?=\S)/.exec(end) ?? /\s+/.exec(end);
+  return at ? end.slice(at.index + at[0].length) : end;
+}
+
+/**
+ * The slots with the text that stands before each one (core 0.17.0): the translator gets it for
+ * reference, so that "The order is fixed now" after a text about columns is not about a purchase.
+ * A table cell gets the text before the table: a neighbouring cell says little, and the same cell
+ * in another row keeps its stored translation. `skip`: text that does not count (already in the
+ * target language).
+ */
+export function slotsWithBefore(lines: Line[], skip: (src: string) => boolean = () => false): Array<{ slot: Slot; before: string }> {
+  const out: Array<{ slot: Slot; before: string }> = [];
+  let before = '';
+  for (const line of lines) {
+    const table = typeof line[0] === 'string' && /^\s*\|$/.test(line[0]);
+    for (const part of line) {
+      if (typeof part === 'string') continue;
+      out.push({ slot: part, before });
+      if (!table && !skip(part.src)) before = tail(part.src);
+    }
+  }
+  return out;
+}
+
 /** Puts the text together. `render` gives the text of each slot. */
 export function render(lines: Line[], text: (s: Slot) => string): string {
   return lines.map((l) => l.map((p) => (typeof p === 'string' ? p : text(p))).join('')).join('\n');

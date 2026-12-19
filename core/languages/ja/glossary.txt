@@ -1,6 +1,9 @@
 # Common dictionary of Solomon's Ring. One entry per line: English = Japanese  # note
 # An entry whose two sides are equal keeps the name unchanged.
-# A project dictionary in <project>/.solomons-ring/glossary.txt wins over this file.
+# The user's own dictionary (glossary.ja.txt in the data folder) wins over this file, and a
+# project dictionary in <project>/.solomons-ring/glossary.txt wins over both.
+# Names of one user's own tools and projects belong in the user's own dictionary, not here
+# (2026-12-14: Argus, Antigravity, natural-japanese, yomiyasu and plamo-ja-mod moved there).
 # Add an entry only after a real mistranslation or a real inconsistency (HANDOVER.md 8.5).
 # Start (2026-12-03): the entries of reference/translate_answer.py and translate_answer2.py
 # that are not specific to one report.
@@ -11,10 +14,8 @@ Claude = Claude
 Orca = Orca
 Orca Mobile = Orca Mobile
 PLaMo = PLaMo
-Argus = Argus
-Antigravity = Antigravity
 Codex = Codex
-Node = Node
+Node.js = Node.js  # 2026-12-09: was "Node", which also matched "nodes" (case is ignored)
 llama-server = llama-server
 llama.cpp = llama.cpp
 RTX 3090 = RTX 3090
@@ -29,9 +30,6 @@ Markdown = Markdown
 mod = mod
 Remote Control = Remote Control
 Solomon's Ring = Solomon's Ring
-natural-japanese = natural-japanese
-yomiyasu = yomiyasu
-plamo-ja-mod = plamo-ja-mod
 
 # Terms
 hook = フック
@@ -62,8 +60,16 @@ worktree = ワークツリー
 repository = リポジトリ
 commit = コミット
 pull request = プルリクエスト
-branch = ブランチ
 terminal = ターミナル
 reply = 返答
-relay = 中継プログラム  # 2026-12-03: the name used in PLAN.ja.md
 core service = コアサービス  # 2026-12-03: the name used in PLAN.ja.md
+# 2026-12-15, from an analysis of past translations. No entry for "branch": it is 「分岐」 in a
+# flowchart, and PLaMo writes 「ブランチ」 for Git without help.
+differentiation = 差別化  # was 微分 in a table heading
+quote only = 要見積もり  # was 引用のみ in a price table
+start race = 起動の競合  # was スタートレース, レース開始
+one day = 1日  # was ある日 in a table cell about the time needed
+# 2026-12-16, from the first export of translation pairs.
+Kiro = Kiro  # was キロ in a table cell
+quote needed = 要見積もり  # was 引用が必要 in a price table
+open point = 未解決の点  # was オープンポイント in a heading

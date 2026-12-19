@@ -46,7 +46,7 @@ async function server(answer: (body: any, req: IncomingMessage) => { status?: nu
   return { url: `http://127.0.0.1:${port}/v1`, seen, close: () => new Promise((r) => s.close(r)) };
 }
 
-const reply = (content: string | null, finish = 'stop') => ({ json: { choices: [{ message: { role: 'assistant', content }, finish_reason: finish }], usage: { completion_tokens: 7 } } });
+const reply = (content: string | null, finish = 'stop') => ({ json: { choices: [{ message: { role: 'assistant', content }, finish_reason: finish }], usage: { prompt_tokens: 90, completion_tokens: 7 } } });
 
 test('config: openai-compatible settings, defaults and required keys', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sr-cfg-'));
@@ -108,7 +108,7 @@ test('openai-compatible: request, key from the environment, extra body, result',
   try {
     const b = new OpenAICompatibleBackend(settings({ baseUrl: s.url, extraBody: { reasoning_effort: 'none', temperature: 0.9 } }), { SR_TEST_KEY: 'k-123' }, () => {});
     const t = await b.translate(REQ);
-    assert.deepEqual([t.text, t.truncated, t.outTokens], ['`npm test` をセッションで実行します。', false, 7]);
+    assert.deepEqual([t.text, t.truncated, t.inTokens, t.outTokens], ['`npm test` をセッションで実行します。', false, 90, 7]);
     const { body, auth } = s.seen[0];
     assert.equal(auth, 'Bearer k-123');
     // extraBody may change temperature (step 1d); model, messages and stream come from the core.
@@ -160,7 +160,7 @@ test('openai-compatible: stop at the limit, reasoning without an answer, server 
 test('openai-compatible: an empty answer stays English in the engine', async () => {
   const s = await server(() => reply(''));
   try {
-    const cfg = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), backend: settings({ baseUrl: s.url }) };
+    const cfg = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt'), backend: settings({ baseUrl: s.url }) };
     const e = new Engine(cfg, new Store(':memory:'), createBackend(cfg, {}, () => {}), () => {});
     const r = await e.translate({ text: 'Hello.' });
     assert.equal(r.status, 'unavailable');
@@ -191,7 +191,7 @@ test('engine: maxConcurrency pieces run at the same time', async () => {
       return { text: `訳:${req.text}`, truncated: false };
     },
   };
-  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), backend, () => {});
+  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), backend, () => {});
   const t0 = Date.now();
   const r = await e.translate({ text: 'A.\n\nB.\n\nC.\n\nD.' });
   assert.equal(r.status, 'ok');

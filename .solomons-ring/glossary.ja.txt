@@ -1,0 +1,4 @@
+# Project dictionary of the Solomon's Ring repository (used only when this folder is in the
+# setting trustedProjects). The common dictionary is in core/languages/ja/glossary.txt.
+context: Solomon's Ring translates the English replies of coding agents into the user's language. It has a core service, a relay between Orca and Claude Code, and an Orca plugin.
+relay = 中継プログラム  # 2026-12-03: the name used in PLAN.ja.md; 2026-12-09: moved here from the common dictionary, because "relay" is an ordinary word in other projects (report of Argus)

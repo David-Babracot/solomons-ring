@@ -77,6 +77,50 @@ test('app: health is open; everything else needs the token from core.token', asy
   }
 });
 
+test('tokens: every finished call of the translator counts, a stored translation does not (0.16.3)', async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), 'sr-app-'));
+  const cfg: Config = { ...loadConfig({ SOLOMONS_RING_DATA: dataDir }), port: 0, commonGlossary: join(dataDir, 'none.txt') };
+  // The first text fails its check once, the last one comes without token numbers.
+  let n = 0;
+  const backend: Backend = {
+    ...fake,
+    attempts: (f) => [f, undefined],
+    translate: async (req) => {
+      if (req.text === 'No numbers here.') return { text: '数字なし。', truncated: false };
+      return { text: n++ === 0 ? '' : '訳です。', truncated: false, inTokens: 100, outTokens: 7 };
+    },
+  };
+  const core = await startCore(cfg, { log: () => {}, backend, onExit: () => {} });
+  try {
+    const translate = (text: string) => call(core.port, 'POST', '/translate', bearer(core.token), JSON.stringify({ text }));
+    await translate('This is a text.');
+    await translate('This is a text.');
+    await translate('No numbers here.');
+    const h = await call(core.port, 'GET', '/health', bearer(core.token));
+    const want = { days: 1, calls: 3, in_tokens: 200, out_tokens: 14, uncounted: 1 };
+    assert.deepEqual(h.json.tokens, { today: want, last_30_days: want });
+    assert.equal((await call(core.port, 'GET', '/health')).json.tokens, undefined);
+  } finally {
+    core.close('test');
+  }
+});
+
+test('tokens: local days, the last 30 of them, and old days leave', () => {
+  const s = new Store(':memory:');
+  const now = new Date(2026, 11, 17, 0, 30);
+  s.usage('a', 10, 1, now);
+  s.usage('b', 20, 2, new Date(2026, 11, 16, 23, 59));
+  s.usage('a', 40, 4, new Date(2026, 10, 18, 0, 0));
+  s.usage('a', 80, 8, new Date(2026, 10, 17, 23, 59));
+  const u = s.usageSummary(now);
+  assert.deepEqual([u.today.calls, u.today.in_tokens, u.today.out_tokens], [1, 10, 1]);
+  assert.deepEqual([u.last_30_days.days, u.last_30_days.calls, u.last_30_days.in_tokens, u.last_30_days.out_tokens], [3, 3, 70, 7]);
+  s.usage('a', 5, 5, new Date(2020, 0, 1));
+  s.trim(10);
+  assert.equal(s.usageSummary(new Date(2020, 0, 1)).last_30_days.calls, 4);
+  s.close();
+});
+
 test('app: a wrong Host or any Origin is refused, also for /health', async () => {
   const { core } = await start();
   try {

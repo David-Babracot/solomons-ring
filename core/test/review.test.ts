@@ -18,7 +18,7 @@ import { ja } from '../src/languages/ja.ts';
 import { Engine } from '../src/translate.ts';
 
 const config = loadConfig({ SOLOMONS_RING_DATA: mkdtempSync(join(tmpdir(), 'sr-base-')) });
-const noGlossary = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') };
+const noGlossary = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') };
 
 test('doc: a chunk that failed is translated again on the next run', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'sr-doc-'));
@@ -90,9 +90,9 @@ test('engine: a chat prefetch lifts a queued document piece out of the backgroun
   };
   const e = new Engine(noGlossary, new Store(':memory:'), backend, () => {});
   // Background work with the chat context (so that its pieces have the same keys as a chat's):
-  // B1 runs; B2 and B3 wait in the background. A chat prefetches B3: the shared job leaves the
-  // background and goes before B2.
-  const bg = e.translate({ text: 'B1.\n\nB2.\n\nB3.', session: 'bg', background: true });
+  // B1 runs; B2 and B3 wait in the background. A chat prefetches B3 (here the first text of its
+  // reply, as in the second request): the shared job leaves the background and goes before B2.
+  const bg = Promise.all([e.translate({ text: 'B1.\n\nB2.', session: 'bg', background: true }), e.translate({ text: 'B3.', session: 'bg0', background: true })]);
   await new Promise((r) => setTimeout(r, 5));
   assert.deepEqual(e.prefetch({ text: 'B3.\n\n', session: 'chat' }), { queued: 0, known: 1 });
   await bg;

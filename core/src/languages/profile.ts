@@ -20,6 +20,8 @@ export interface LanguageProfile {
    * result unchanged, for example a Japanese term that the agent quotes from a Japanese screen.
    */
   keptSpans(text: string): string[];
+  /** More hard failures that only this language can judge (the kind before a colon goes into the log). Undefined: none. */
+  problems?: (src: string, out: string) => string[];
   /** Joins the pieces of a long paragraph after the translation. */
   joiner: string;
   /** The punctuation after a bold label ("**Title.** body", "**Title:** body", "**Title**: body"). */

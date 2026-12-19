@@ -15,7 +15,7 @@ import { loadConfig, type OpenAICompatibleSettings } from '../src/config.ts';
 import { Engine } from '../src/translate.ts';
 
 const config = loadConfig({ SOLOMONS_RING_DATA: mkdtempSync(join(tmpdir(), 'sr-base-')) });
-const noGlossary = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') };
+const noGlossary = { ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') };
 
 /** A back end whose answers wait until the request's signal fires or `ms` pass. */
 function slow(ms: number) {

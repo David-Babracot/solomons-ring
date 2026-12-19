@@ -31,6 +31,9 @@ jobs:
       - name: Tests of the privacy check
         run: python -X utf8 tools/test_privacy_check.py
 
+      - name: Tests of the export of translation pairs
+        run: python -X utf8 tools/test_export_pairs.py
+
       - uses: actions/setup-node@v4
         with:
           node-version: '24'

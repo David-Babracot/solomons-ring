@@ -7,13 +7,14 @@
 // pieces enter the queue without a waiter and stay there until they are done, so the final
 // request mostly finds them in the cache.
 
-import type { Backend } from './backends/backend.ts';
-import { cacheKey, type Store } from './cache.ts';
+import type { Backend, Translation } from './backends/backend.ts';
+import { cacheKey, type Store, type TranslationMeta } from './cache.ts';
 import { check, protect, unprotect } from './checks.ts';
 import type { Config } from './config.ts';
 import { glossaryFor, select, type Entry } from './glossary.ts';
 import { profileFor, type LanguageProfile } from './languages/index.ts';
-import { parse, render, slots, splitLong, type Form, type Slot } from './markdown.ts';
+import { parse, render, slotsWithBefore, splitLong, tail, type Form, type Slot } from './markdown.ts';
+import { VERSION } from './version.ts';
 
 export interface TranslateRequest {
   text: string;
@@ -46,6 +47,59 @@ export interface TranslateResult {
   late: number;
   skipped: number;
   ms: number;
+}
+
+const metaOf = (form: Form, kind: TranslationMeta['kind'], entries: Entry[], before: string): TranslationMeta => ({
+  form,
+  kind,
+  entries: entries.map((e) => ({ en: e.en, target: e.target })),
+  ...(before ? { before } : {}),
+});
+
+/** The context with the text before the piece. The wording was tested on 2026-12-17 with PLaMo 8B and 31B. */
+export function contextWith(context: string, before: string): string {
+  return before ? `${context} The text directly before this one, for reference only: "${before}"` : context;
+}
+
+/** One piece as the translator gets it. */
+export interface Piece {
+  src: string;
+  form: Form;
+  /** The sentences about the text, without the text before. */
+  context: string;
+  before: string;
+  entries: Entry[];
+}
+
+/**
+ * Translates one piece with a back end: protects the terms, checks the result, and tries once more
+ * after a hard failure. The second try also leaves out the text before, in case it caused the error.
+ */
+export async function translateChecked(
+  backend: Pick<Backend, 'attempts' | 'translate'>,
+  p: Piece,
+  lang: LanguageProfile,
+  to: string,
+  signal?: AbortSignal,
+  onCall: (t: Translation) => void = () => {},
+): Promise<{ out: string; hard: string[]; soft: string[] }> {
+  const maxTokens = Math.min(2048, 96 + Math.ceil(p.src.length * 1.2));
+  // Japanese terms go to the translator as code spans, so it copies them exactly.
+  const guarded = protect(p.src, lang);
+  let last: { out: string; hard: string[]; soft: string[] } | undefined;
+  // A failed hard check gets the next try that the back end offers.
+  for (const [i, f] of backend.attempts(p.form).entries()) {
+    signal?.throwIfAborted();
+    const context = i === 0 ? contextWith(p.context, p.before) : p.context;
+    const c = await backend.translate({ text: guarded.text, from: 'en', to, context, glossary: p.entries, form: f, maxTokens, signal });
+    onCall(c);
+    let out = unprotect(c.text, guarded.spans);
+    if (p.form === 'plain') out = lang.finishPlain(out);
+    last = { out, ...check(p.src, out, p.entries, c.truncated, lang) };
+    if (last.hard.length === 0) return last;
+  }
+  if (!last) throw new Error('the back end offers no attempt');
+  return last;
 }
 
 /** The outcome of one piece. `out` undefined: stays English. */
@@ -81,6 +135,8 @@ export class Engine {
   private seq = 0;
   /** At most this many prefetch pieces wait in the queue; the oldest leave first. */
   maxPrefetchQueued = 300;
+  /** Called after a new translation was stored (the parallel test of a second model). */
+  onStored: ((key: string, context: string) => void) | undefined;
   focus: string | undefined;
   private cfg: Config;
   private lang: LanguageProfile;
@@ -96,8 +152,14 @@ export class Engine {
     this.lang = profileFor(cfg.language);
   }
 
-  private key(src: string, form: Form, context: string, entries: Entry[]): string {
-    return cacheKey({ src, dir: `en-${this.cfg.language}`, form, context, glossary: entries, backend: this.backend.cacheId });
+  private key(p: Piece): string {
+    return cacheKey({ src: p.src, dir: `en-${this.cfg.language}`, form: p.form, context: contextWith(p.context, p.before), glossary: p.entries, backend: this.backend.cacheId });
+  }
+
+  /** A long slot becomes several pieces; each later one has the piece before it as its text before. */
+  private piecesOf(s: Slot, before: string, context: string, glossary: Entry[]): Piece[] {
+    const parts = splitLong(s.src, this.cfg.maxPieceChars);
+    return parts.map((src, i) => ({ src, form: s.form, context, before: i === 0 ? before : tail(parts[i - 1]), entries: select(glossary, src) }));
   }
 
   get queueLength(): number {
@@ -109,8 +171,9 @@ export class Engine {
     const session = req.session ?? '';
     const seq = ++this.seq;
     const lines = parse(req.text, this.lang.labelPunct);
-    const all = slots(lines);
-    const glossary = glossaryFor(this.cfg.commonGlossary, req.cwd, this.lang.code, this.cfg.trustedProjects);
+    const placed = slotsWithBefore(lines, (s) => this.lang.isMostlyTarget(s));
+    const all = placed.map((p) => p.slot);
+    const glossary = glossaryFor([this.cfg.commonGlossary, this.cfg.userGlossary], req.cwd, this.lang.code, this.cfg.trustedProjects);
     const base = req.kind === 'document' ? this.lang.docContext : this.lang.chatContext;
     const context = glossary.context ? `${base} ${glossary.context}` : base;
 
@@ -118,18 +181,19 @@ export class Engine {
     const counts = { translated: 0, cached: 0, failed: 0, late: 0, skipped: 0 };
     const own: Job[] = [];
     let order = 0;
-    for (const s of all) {
+    for (const { slot: s, before } of placed) {
       if (this.lang.isMostlyTarget(s.src)) {
         counts.skipped++;
         results.set(s, Promise.resolve(s.src));
         continue;
       }
-      const pieces = splitLong(s.src, this.cfg.maxPieceChars).map((p) => {
-        const entries = select(glossary.entries, p);
-        const key = this.key(p, s.form, context, entries);
-        const hit = this.store.get(key);
+      const pieces = this.piecesOf(s, before, context, glossary.entries).map((piece) => {
+        const p = piece.src;
+        const key = this.key(piece);
+        const meta = metaOf(s.form, req.kind ?? 'chat', piece.entries, piece.before);
+        const hit = this.store.get(key, p, meta);
         if (hit) return Promise.resolve<PieceResult>({ out: hit.out, cached: true, failed: false });
-        const job = this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(p, s.form, context, entries, key, signal), false, req.background === true);
+        const job = this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal), false, req.background === true);
         own.push(job);
         return job.promise;
       });
@@ -199,15 +263,17 @@ export class Engine {
   prefetch(req: TranslateRequest): PrefetchResult {
     const session = req.session ?? '';
     const seq = ++this.seq;
-    const glossary = glossaryFor(this.cfg.commonGlossary, req.cwd, this.lang.code, this.cfg.trustedProjects);
+    const glossary = glossaryFor([this.cfg.commonGlossary, this.cfg.userGlossary], req.cwd, this.lang.code, this.cfg.trustedProjects);
     const context = glossary.context ? `${this.lang.chatContext} ${glossary.context}` : this.lang.chatContext;
     const result: PrefetchResult = { queued: 0, known: 0 };
     let order = 0;
-    for (const s of slots(parse(req.text, this.lang.labelPunct))) {
+    // The finished part is the beginning of the reply, so the text before each piece is the same here
+    // as in the final request, and so are the keys.
+    for (const { slot: s, before } of slotsWithBefore(parse(req.text, this.lang.labelPunct), (t) => this.lang.isMostlyTarget(t))) {
       if (this.lang.isMostlyTarget(s.src)) continue;
-      for (const p of splitLong(s.src, this.cfg.maxPieceChars)) {
-        const entries = select(glossary.entries, p);
-        const key = this.key(p, s.form, context, entries);
+      for (const piece of this.piecesOf(s, before, context, glossary.entries)) {
+        const p = piece.src;
+        const key = this.key(piece);
         const shared = this.inFlight.get(key);
         if (shared) {
           // The chat wants a piece that is already queued (for example by a document): it leaves
@@ -217,11 +283,12 @@ export class Engine {
           result.known++;
           continue;
         }
-        if (this.store.get(key)) {
+        const meta = metaOf(s.form, 'chat', piece.entries, piece.before);
+        if (this.store.get(key, p, meta)) {
           result.known++;
           continue;
         }
-        this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(p, s.form, context, entries, key, signal), true, false);
+        this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal), true, false);
         result.queued++;
       }
     }
@@ -317,29 +384,28 @@ export class Engine {
     }
   }
 
-  private async translatePiece(src: string, form: Form, context: string, entries: Entry[], key: string, signal: AbortSignal): Promise<PieceResult> {
-    const maxTokens = Math.min(2048, 96 + Math.ceil(src.length * 1.2));
-    // Japanese terms go to the translator as code spans, so it copies them exactly.
-    const guarded = protect(src, this.lang);
-    let last: { out: string; hard: string[] } | undefined;
-    // A failed hard check gets the next try that the back end offers.
-    for (const f of this.backend.attempts(form)) {
-      signal.throwIfAborted();
-      const c = await this.backend.translate({ text: guarded.text, from: 'en', to: this.cfg.language, context, glossary: entries, form: f, maxTokens, signal });
-      let out = unprotect(c.text, guarded.spans);
-      if (form === 'plain') out = this.lang.finishPlain(out);
-      const r = check(src, out, entries, c.truncated, this.lang);
-      if (r.hard.length === 0) {
-        this.store.put(key, out, r.soft);
-        return { out, cached: false, failed: false };
+  private async translatePiece(p: Piece, key: string, meta: TranslationMeta, signal: AbortSignal): Promise<PieceResult> {
+    const r = await translateChecked(this.backend, p, this.lang, this.cfg.language, signal, (c) => {
+      try {
+        this.store.usage(this.backend.cacheId, c.inTokens, c.outTokens);
+      } catch (e) {
+        // The numbers are never worth a lost translation.
+        this.log(`usage not stored: ${(e as Error).message}`);
       }
-      last = { out, hard: r.hard };
+    });
+    if (r.hard.length === 0) {
+      this.store.put(key, r.out, r.soft, p.src, { ...meta, core: VERSION });
+      try {
+        this.onStored?.(key, p.context);
+      } catch (e) {
+        this.log(`parallel test: ${(e as Error).message}`);
+      }
+      return { out: r.out, cached: false, failed: false };
     }
-    if (!last) throw new Error('the back end offers no attempt');
     // The failure table (local SQLite) keeps the details; the log keeps only the kinds of failure,
     // because a code span or a span of the target language is text of the reply.
-    this.store.failure(src, last.out, last.hard);
-    this.log(`check failed: ${[...new Set(last.hard.map((h) => h.split(':')[0]))].join('; ')}`);
+    this.store.failure(p.src, r.out, r.hard);
+    this.log(`check failed: ${[...new Set(r.hard.map((h) => h.split(':')[0]))].join('; ')}`);
     return { cached: false, failed: true };
   }
 }

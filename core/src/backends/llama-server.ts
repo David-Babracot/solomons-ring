@@ -15,6 +15,7 @@ import type { LlamaServerSettings } from '../config.ts';
 import type { Form } from '../markdown.ts';
 import { isLoopback, type Backend, type PieceRequest, type Translation } from './backend.ts';
 import { buildPrompt, PROMPT_VERSION, STOP } from './plamo-prompt.ts';
+import { rotateLog } from '../log-file.ts';
 
 const run = promisify(execFile);
 
@@ -43,6 +44,59 @@ async function getJson(url: string, timeoutMs: number): Promise<any | undefined>
   }
 }
 
+/** The HTTP status of a GET, or undefined when nothing answers on that address. */
+async function httpStatus(url: string, timeoutMs: number): Promise<number | undefined> {
+  try {
+    const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: 'error' });
+    await r.body?.cancel();
+    return r.status;
+  } catch {
+    return undefined;
+  }
+}
+
+/** True when a llama-server on this address is still loading its model (/health: 503 "Loading model"). */
+async function loading(base: string): Promise<boolean> {
+  try {
+    const r = await fetch(`${base}/health`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
+    if (r.status !== 503) {
+      await r.body?.cancel();
+      return false;
+    }
+    return /loading model/i.test((await r.text()).slice(0, 2000));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Whether a llama-server runs with a draft model: `speculative` of its first slot in `/slots`
+ * (checked on 2026-12-14 with build b12202: true for a server started with `-md`). Null when the
+ * server does not answer it (for example `--no-slots`). Only that one field is read; the slots
+ * also hold prompt text, which the core never keeps.
+ */
+async function speculating(base: string): Promise<boolean | null> {
+  const slots = await getJson(`${base}/slots`, 1500);
+  const first = Array.isArray(slots) ? slots[0] : undefined;
+  return typeof first?.speculative === 'boolean' ? first.speculative : null;
+}
+
+/**
+ * The environment of the own server (core 0.16.2). The model runs on the GPU, but by default
+ * llama-server also keeps the model files mapped in main memory and stores up to 8 GiB of earlier
+ * prompts there: 26 GB in all, measured on 2026-12-16. The core never repeats a prompt, because it
+ * has its own cache. Variables and not arguments: a llama-server that does not know one ignores
+ * it, but it refuses to start with an unknown argument. A variable that the user set wins.
+ */
+export function serverEnv(env: Record<string, string | undefined> = process.env): Record<string, string | undefined> {
+  return { LLAMA_ARG_LOAD_MODE: 'none', LLAMA_ARG_CACHE_RAM: '0', ...env };
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/** A start lock older than this is stale even when its process still lives (the start waits at most about 12 minutes). */
+const LOCK_STALE_MS = 20 * 60_000;
+
 function alive(pid: number): boolean {
   try {
     process.kill(pid, 0);
@@ -63,7 +117,10 @@ export class LlamaServerBackend implements Backend {
   own = false;
   pid: number | undefined;
   lastError: string | undefined;
-  /** Whether the own server runs with the draft model; null for a borrowed or adopted server. */
+  /**
+   * Whether the server runs with a draft model. For an adopted or borrowed server it comes from
+   * `/slots` (`speculative`; core 0.14.1, before always null); null when the server does not say.
+   */
   draft: boolean | null = null;
   private starting: Promise<string> | undefined;
   private idleTimer: NodeJS.Timeout | undefined;
@@ -110,6 +167,21 @@ export class LlamaServerBackend implements Backend {
     this.ensure().catch(() => {});
   }
 
+  /**
+   * Takes over the server that an earlier core left running, so that the idle stop applies to it
+   * (core 0.16.2; before, only the next translation did, and without one the model stayed loaded).
+   * Never starts a server.
+   */
+  async adopt(): Promise<void> {
+    if (this.cfg.url) return;
+    const pid = this.readPid();
+    if (pid === undefined || !alive(pid)) return;
+    // The process id may belong to another program by now: a PLaMo server must answer on the port.
+    const base = `http://127.0.0.1:${this.cfg.port}`;
+    const isPlamo = async () => JSON.stringify((await getJson(`${base}/props`, 1500)) ?? '').toLowerCase().includes('plamo');
+    if ((await loading(base)) || (await isPlamo())) await this.ensure().catch(() => {});
+  }
+
   async ensure(): Promise<string> {
     this.touch();
     if (this.state === 'ready' && this.url) return this.url;
@@ -139,20 +211,83 @@ export class LlamaServerBackend implements Backend {
     return this.starting;
   }
 
+  /**
+   * Looks for a running PLaMo server, and starts one only when none runs or loads. Two programs
+   * that both "check, then start" each started a 31B server on 2026-12-08 (report of Argus,
+   * 2026-12-09): a server that still loads does not answer /props, and the free GPU memory was
+   * read before either model was loaded. So: (1) a port whose /health answers 503 "Loading model"
+   * holds a llama-server that is loading, and the core waits for it; (2) cores take a lock between
+   * processes around the whole search and start; (3) `start` refuses a port that another server
+   * holds, and accepts the ready answer only while its own child lives.
+   */
   private async find(): Promise<string> {
+    return this.withStartLock(async () => {
+      for (const port of this.cfg.scanPorts) {
+        const url = await this.lookAt(port);
+        if (url) return url;
+      }
+      return this.start();
+    });
+  }
+
+  /** The URL when a PLaMo server runs on the port (after waiting while it loads), else undefined. */
+  private async lookAt(port: number): Promise<string | undefined> {
+    const base = `http://127.0.0.1:${port}`;
+    if (await loading(base)) {
+      this.log(`a llama-server on port ${port} is loading its model; waiting for it`);
+      for (let i = 0; i < 480 && (await loading(base)); i++) await sleep(this.cfg.pollMs ?? 500);
+    }
+    const props = await getJson(`${base}/props`, 1500);
+    if (props === undefined || !JSON.stringify(props).toLowerCase().includes('plamo')) return undefined;
     // A server that this core started before, and that still runs (the core was restarted).
     const ownPid = this.readPid();
-    for (const port of this.cfg.scanPorts) {
-      const props = await getJson(`http://127.0.0.1:${port}/props`, 1500);
-      if (props !== undefined && JSON.stringify(props).toLowerCase().includes('plamo')) {
-        this.own = port === this.cfg.port && ownPid !== undefined && alive(ownPid);
-        this.pid = this.own ? ownPid : undefined;
-        this.draft = null;
-        this.log(`plamo found on port ${port} (${this.own ? 'own, adopted' : 'borrowed'})`);
-        return `http://127.0.0.1:${port}`;
+    this.own = port === this.cfg.port && ownPid !== undefined && alive(ownPid);
+    this.pid = this.own ? ownPid : undefined;
+    this.draft = await speculating(base);
+    this.log(`plamo found on port ${port} (${this.own ? 'own, adopted' : 'borrowed'}, draft ${this.draft === null ? 'unknown' : this.draft ? 'on' : 'off'})`);
+    return base;
+  }
+
+  /** Runs `fn` while this process holds the start lock in the data folder. */
+  private async withStartLock<T>(fn: () => Promise<T>): Promise<T> {
+    mkdirSync(this.dataDir, { recursive: true });
+    const lock = join(this.dataDir, 'plamo-start.lock');
+    for (let i = 0; ; i++) {
+      try {
+        writeFileSync(lock, JSON.stringify({ pid: process.pid, at: Date.now() }), { flag: 'wx' });
+        break;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      }
+      let holder: { pid?: number; at?: number } = {};
+      try {
+        holder = JSON.parse(readFileSync(lock, 'utf8'));
+      } catch {
+        // Unreadable: written just now, or broken. A broken one becomes stale by its age below.
+      }
+      const stale =
+        (typeof holder.pid === 'number' && !alive(holder.pid)) ||
+        (typeof holder.at === 'number' && Date.now() - holder.at > LOCK_STALE_MS) ||
+        (holder.pid === undefined && i >= 20);
+      if (stale) {
+        this.log('removing a stale PLaMo start lock');
+        rmSync(lock, { force: true });
+        continue;
+      }
+      if (i === 0) this.log(`another core (pid ${holder.pid ?? '?'}) is starting PLaMo; waiting`);
+      if (i * (this.cfg.pollMs ?? 500) > LOCK_STALE_MS) throw new Error('another process holds the PLaMo start lock');
+      await sleep(this.cfg.pollMs ?? 500);
+    }
+    try {
+      return await fn();
+    } finally {
+      // Remove only the own lock (another process may have taken a lock that it judged stale).
+      try {
+        if (JSON.parse(readFileSync(lock, 'utf8')).pid === process.pid) rmSync(lock, { force: true });
+      } catch {
+        // Already gone.
       }
     }
-    return this.start();
   }
 
   private readPid(): number | undefined {
@@ -181,12 +316,18 @@ export class LlamaServerBackend implements Backend {
     if (!server || !model) throw new Error('no PLaMo server runs, and backend.server or backend.model is not set in the settings file');
     if (!existsSync(server)) throw new Error(`llama-server is missing: ${server}`);
     if (!existsSync(model)) throw new Error(`the model file is missing: ${model}`);
+    // Another program's server on the own port would answer the wait below as if it were the
+    // core's own server (report of Argus, 2026-12-09).
+    const taken = await httpStatus(`http://127.0.0.1:${this.cfg.port}/health`, 1500);
+    if (taken !== undefined) throw new Error(`port ${this.cfg.port} is used by another server that is not PLaMo (HTTP ${taken})`);
     const free = await this.gpuFreeMiB();
     if (free === undefined || free < this.cfg.needFreeMiB) {
       throw new Error(`not enough free GPU memory: ${free ?? 'unknown'} MiB < ${this.cfg.needFreeMiB} MiB`);
     }
     mkdirSync(this.dataDir, { recursive: true });
-    const logFd = openSync(join(this.dataDir, 'llama-server.log'), 'a');
+    const serverLog = join(this.dataDir, 'llama-server.log');
+    rotateLog(serverLog);
+    const logFd = openSync(serverLog, 'a');
     const t0 = Date.now();
     const draft = existsSync(this.cfg.draftModel) && free >= this.cfg.needFreeMiB + this.cfg.draftExtraMiB;
     const args = ['-m', model, '-ngl', '99', '-c', '4096', '-np', '1', '--port', String(this.cfg.port), '--host', '127.0.0.1'];
@@ -195,7 +336,7 @@ export class LlamaServerBackend implements Backend {
     }
     let child;
     try {
-      child = spawn(server, args, { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', logFd] });
+      child = spawn(server, args, { detached: true, windowsHide: true, stdio: ['ignore', 'ignore', logFd], env: serverEnv() });
     } finally {
       // The child has its own handle of the log; the core's handle is no longer needed.
       closeSync(logFd);
@@ -222,6 +363,12 @@ export class LlamaServerBackend implements Backend {
       }
       const h = await getJson(`${url}/health`, 1000);
       if (h?.status === 'ok') {
+        // The answer counts only while the own child still lives: a child that could not take
+        // the port has ended, and the answer came from another server.
+        if (exited || !alive(child.pid)) {
+          this.forgetOwn();
+          throw new Error(`llama-server exited, and another server answers on port ${this.cfg.port}; see llama-server.log`);
+        }
         this.log(`plamo ready after ${((Date.now() - t0) / 1000).toFixed(1)} s`);
         return url;
       }
@@ -306,7 +453,9 @@ export class LlamaServerBackend implements Backend {
           text: String(d.content ?? '').trim(),
           truncated: d.stop_type === 'limit' || d.stopped_limit === true,
           ms: Date.now() - t0,
-          outTokens: d.timings?.predicted_n ?? d.tokens_predicted ?? 0,
+          // Not `timings.prompt_n`: that leaves out the part that was still in the slot.
+          inTokens: d.tokens_evaluated,
+          outTokens: d.timings?.predicted_n ?? d.tokens_predicted,
         };
       } catch (e) {
         // The server may have gone away (stopped by its owner, or crashed). Look again once.

@@ -75,6 +75,8 @@ export function check(src: string, out: string, glossary: Entry[], truncated: bo
     hard.push(`no ${lang.name} in the result`);
   }
 
+  if (lang.problems && out.trim()) hard.push(...lang.problems(src, out));
+
   for (const e of glossary) {
     if (!out.includes(e.target)) soft.push(`glossary: ${e.en} -> ${e.target}`);
   }

@@ -210,7 +210,8 @@ export class OpenAICompatibleBackend implements Backend {
       // A reasoning model may spend all tokens before the answer: that is a stop at the limit too.
       truncated: choice.finish_reason === 'length' || (text === '' && (raw.includes('<think>') || (typeof reasoning === 'string' && reasoning !== ''))),
       ms: Date.now() - t0,
-      outTokens: d.usage?.completion_tokens ?? 0,
+      inTokens: d.usage?.prompt_tokens,
+      outTokens: d.usage?.completion_tokens,
     };
   }
 

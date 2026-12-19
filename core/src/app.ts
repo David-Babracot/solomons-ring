@@ -49,6 +49,7 @@ import { translateItems, MAX_ITEMS } from './items.ts';
 import { profileFor } from './languages/index.ts';
 import { handleRpc, type ToolContext } from './mcp-protocol.ts';
 import { RelayStateStore } from './relay-state.ts';
+import { ShadowRunner, type ShadowDeps } from './shadow.ts';
 import { Engine } from './translate.ts';
 import { VERSION } from './version.ts';
 
@@ -68,6 +69,10 @@ export interface CoreOptions {
   /** Called when the core ends (default: nothing; `server.ts` exits the process). */
   onExit?: (code: number) => void;
   env?: Record<string, string | undefined>;
+  /** The settings file of the parallel test of a second model (`shadow.ts`); none: no test. */
+  shadowFile?: string;
+  /** For tests of the parallel test. */
+  shadowDeps?: Partial<ShadowDeps>;
 }
 
 export interface Core {
@@ -142,6 +147,19 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   const engine = new Engine(cfg, store, backend, log);
   const lang = profileFor(cfg.language);
   const relay = new RelayStateStore(cfg.dataDir);
+  const shadow = opts.shadowFile
+    ? new ShadowRunner({
+        store,
+        lang,
+        language: cfg.language,
+        dataDir: cfg.dataDir,
+        file: opts.shadowFile,
+        reservedPorts: cfg.backend.type === 'llama-server' ? [...cfg.backend.scanPorts, cfg.backend.port, cfg.port] : [cfg.port],
+        log,
+        ...opts.shadowDeps,
+      })
+    : undefined;
+  if (shadow) engine.onStored = (key, context) => shadow.added(key, context);
   const token = randomBytes(32).toString('hex');
   const tokenFile = join(cfg.dataDir, TOKEN_FILE);
   const startedAt = Date.now();
@@ -218,6 +236,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         backend: backend.status(),
         settings: { file: cfg.settingsFile, problems: cfg.settingsProblems, configured: cfg.configured },
         queue: engine.queueLength,
+        tokens: store.usageSummary(),
+        ...(shadow ? { shadow: shadow.status() } : {}),
         relay: relay.state,
       });
     }
@@ -357,6 +377,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       closed = true;
       log(`core stopping: ${reason}${keepModel ? ' (the model server stays)' : ''}`);
       clearInterval(idleCheck);
+      shadow?.stop();
       if (!keepModel) backend.stopSync();
       try {
         if (readFileSync(tokenFile, 'utf8') === token) rmSync(tokenFile, { force: true });
@@ -395,6 +416,9 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, tokenFile);
       log(`core ${VERSION} listening on 127.0.0.1:${port}, pid ${process.pid}, auth ${cfg.auth}${opts.ownerPid ? `, owner ${opts.ownerPid}` : ''}`);
+      // Only the core that owns the port takes over a model server of the core before it.
+      backend.adopt?.().catch((e: Error) => log(`adopt: ${e.message}`));
+      shadow?.start();
       resolve(core);
     });
   });

@@ -30,6 +30,8 @@ export interface Translation {
   /** The back end stopped at the token limit: the text is incomplete. */
   truncated: boolean;
   ms?: number;
+  /** Tokens of the whole prompt and of the answer, as the server counts them; undefined: not told. */
+  inTokens?: number;
   outTokens?: number;
 }
 
@@ -64,6 +66,8 @@ export interface Backend {
   attempts(form: Form): Array<Form | undefined>;
   /** Starts a managed server early; errors stay in the state. */
   warm(): void;
+  /** Takes over a managed server that an earlier core left running; never starts one. */
+  adopt?(): Promise<void>;
   status(): Record<string, unknown>;
   stop(): Promise<void>;
   /** Synchronous stop for the exit of the process. */

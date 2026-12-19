@@ -69,6 +69,9 @@ class Gate implements Backend {
   warm(): void {
     if (!this.block) this.inner.warm();
   }
+  async adopt(): Promise<void> {
+    await this.inner.adopt?.();
+  }
   status() {
     const s = this.inner.status();
     return this.block ? { ...s, state: 'blocked', last_error: REASON[this.block] } : s;

@@ -115,7 +115,7 @@ function fakeDe(calls: string[] = []): Backend & { calls: string[]; requests: Pi
 
 test('engine (generic): German target, no skipping, sentences joined with a space, the German mark', async () => {
   const t = fakeDe();
-  const cfg = { ...config, language: 'de', commonGlossary: join(tmpdir(), 'missing-glossary.txt'), maxPieceChars: 40 };
+  const cfg = { ...config, language: 'de', commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt'), maxPieceChars: 40 };
   const e = new Engine(cfg, new Store(':memory:'), t, () => {});
   const r = await e.translate({ text: '# Title\n\nこれは Orca の日本語の文です。\n\nFirst sentence here. Second sentence here. Third one.\n\nA `FAIL` case.' });
   // Text in Japanese is not "already German": it goes to the translator too.
@@ -133,7 +133,7 @@ test('engine (generic): German target, no skipping, sentences joined with a spac
 
 test('engine: the Japanese profile is the one of the default settings', async () => {
   const t = fakeDe();
-  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), t, () => {});
+  const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), t, () => {});
   const r = await e.translate({ text: 'これは Orca の日本語の文です。' });
   assert.equal(r.status, 'skipped');
   assert.equal(r.skipped, 1);

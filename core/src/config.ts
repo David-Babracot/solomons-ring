@@ -38,6 +38,8 @@ export interface LlamaServerSettings {
   draftExtraMiB: number;
   /** The own server leaves the GPU after this idle time (the user's decision of 2026-12-02: 10 minutes). */
   idleMs: number;
+  /** Tests only: the wait between two checks while a server loads (default 500 ms). Not read from the settings file. */
+  pollMs?: number;
 }
 
 /** Any server with the OpenAI chat API: llama.cpp, LM Studio, Ollama, vLLM, MLX servers, or a cloud service. */
@@ -79,6 +81,12 @@ export interface Config {
   language: string;
   /** The common glossary. Default: `core/languages/<language>/glossary.txt`. */
   commonGlossary: string;
+  /**
+   * The user's own glossary, for names of the user's own tools and projects (it wins over the
+   * common one, a project glossary wins over it). Default: `glossary.<language>.txt` in the data
+   * folder; a missing file is no problem.
+   */
+  userGlossary: string;
   /** The core itself ends after this idle time. */
   coreIdleMs: number;
   backend: BackendSettings;
@@ -164,6 +172,7 @@ function defaults(dataDir: string): Config {
     // The tested language. The plugin will write the user's choice into the settings file.
     language: 'ja',
     commonGlossary: '',
+    userGlossary: '',
     coreIdleMs: 3 * 60 * 60_000,
     backend: llamaServerDefaults(dataDir),
     maxPieceChars: 1200,
@@ -383,6 +392,7 @@ export function loadConfig(env: Env, text?: string): Config {
     else problems.push(`SOLOMONS_RING_LANGUAGE: "${envLanguage}" is not a language code, ignored`);
   }
   cfg.commonGlossary = env.SOLOMONS_RING_GLOSSARY ?? (cfg.commonGlossary || join(CORE_DIR, 'languages', cfg.language, 'glossary.txt'));
+  cfg.userGlossary = env.SOLOMONS_RING_USER_GLOSSARY ?? join(dataDir, `glossary.${cfg.language}.txt`);
   const b = cfg.backend;
   if (b.type === 'llama-server') {
     const url = env.SOLOMONS_RING_PLAMO_URL?.trim();

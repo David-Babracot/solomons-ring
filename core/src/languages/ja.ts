@@ -5,16 +5,35 @@ import type { LanguageProfile } from './profile.ts';
 const JA_CHAR = /[぀-ヿ㐀-䶿一-鿿ｦ-ﾟ々〆ー]/g;
 const ASCII_WORD_CHAR = /[A-Za-z]/g;
 const CODE_SPAN = /`[^`\n]+`/g;
-/** Japanese text with its quotes and brackets: 「使っていた時間」, 設定 → 見た目. */
-const JA_SPAN = /[぀-ヿ㐀-䶿一-鿿々〆ー「」『』（）・]+/g;
+/**
+ * Japanese text with its quotes and brackets: 「使っていた時間」, 設定 → 見た目. A closed quote is one
+ * unit with everything in it: 「言い直すと、その場で図も直る」 was split at 「、」 and then rewritten by
+ * the translator, so the check failed and the block stayed English (2026-12-15).
+ */
+const JA_SPAN = /(?:「[^「」`\n]*」|『[^『』`\n]*』|[぀-ヿ㐀-䶿一-鿿々〆ー「」『』（）・])+/g;
+/** Words that show that a text is an English sentence or phrase, not a list of names. */
+const ENGLISH_GLUE = /(?<![\w./@-])(?:the|an?|is|are|was|were|be|has|have|in|on|of|to|with|for|and|or|not|under|from|by|that|this|its|it|says?|stays?)(?![\w/@-])/i;
+const LOWER_WORD = /(?<![\w./@-])[a-z]{2,}(?![\w/@-])/g;
 
 export function hasJapanese(text: string): boolean {
   return /[぀-ヿ㐀-䶿一-鿿]/.test(text);
 }
 
+/**
+ * An English sentence around Japanese quotes or names: 'The first block says 「…」.' Outside the
+ * quotes it has English words but no hiragana, which every Japanese sentence has.
+ */
+function isEnglishFrame(text: string): boolean {
+  const frame = text.replace(/「[^「」]*」|『[^『』]*』/g, ' ');
+  return !/[ぁ-ゖ]/.test(frame) && ENGLISH_GLUE.test(frame) && (frame.match(LOWER_WORD)?.length ?? 0) >= 3;
+}
+
 /** Text that is mainly Japanese already. Code spans do not count. */
 export function isMostlyJapanese(text: string): boolean {
   const t = text.replace(/`[^`]*`/g, '');
+  // Before core 0.15.0 such a sentence was skipped when its quotes were long, and it stayed
+  // English without a mark.
+  if (isEnglishFrame(t)) return false;
   const ja = t.match(JA_CHAR)?.length ?? 0;
   const latin = t.match(ASCII_WORD_CHAR)?.length ?? 0;
   // A kanji or kana carries about as much as two or three Latin letters.
@@ -23,8 +42,36 @@ export function isMostlyJapanese(text: string): boolean {
 
 /** The Japanese spans of a text outside code spans: at least two characters, with kana or kanji. */
 export function japaneseSpans(text: string): string[] {
-  const plain = text.replace(CODE_SPAN, ' ');
+  // A line break, so that a quote around a code span is not taken as one unit: the code span is
+  // protected by its own backticks, and the quote's text would not be found in the result.
+  const plain = text.replace(CODE_SPAN, '\n');
   return (plain.match(JA_SPAN) ?? []).filter((span) => span.length >= 2 && /[぀-ヿ㐀-鿿]/.test(span));
+}
+
+const squash = (text: string) => text.replace(/[\s.,:;。、，：；]/g, '');
+
+/**
+ * Two errors that looked like good results (analysis of 2026-12-15):
+ * - an English sentence that comes back unchanged. Names and lists of names may stay;
+ * - a dollar amount that became yen ("$2,700" → 「2,700円」).
+ */
+export function japaneseProblems(src: string, out: string): string[] {
+  const problems: string[] = [];
+  const plain = src.replace(CODE_SPAN, ' ');
+  if (squash(src) === squash(out) && ENGLISH_GLUE.test(plain) && (plain.match(LOWER_WORD)?.length ?? 0) >= 3) {
+    problems.push('sentence left in English');
+  }
+  const flat = (text: string) => text.replace(/[\s,，]/g, '').replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+  const from = flat(plain);
+  const to = flat(out.replace(CODE_SPAN, ' '));
+  const srcHasYen = /円|[¥￥]|\byen\b|\bJPY\b/i.test(plain);
+  for (const m of plain.matchAll(/\$\s?(\d+(?:,\d{3})*(?:\.\d+)?)/g)) {
+    const value = m[1].replace(/,/g, '');
+    const asYen = new RegExp(`(?<![\\d.])${value.replace('.', '\\.')}円`);
+    const lost = !srcHasYen && to.includes('円') && !/[$＄]|ドル|USD/.test(to);
+    if ((asYen.test(to) && !asYen.test(from)) || lost) problems.push(`currency changed: $${m[1]}`);
+  }
+  return problems;
 }
 
 export const ja: LanguageProfile = {
@@ -34,6 +81,7 @@ export const ja: LanguageProfile = {
   isMostlyTarget: isMostlyJapanese,
   hasTarget: hasJapanese,
   keptSpans: japaneseSpans,
+  problems: japaneseProblems,
   // Japanese has no spaces between sentences.
   joiner: '',
   labelPunct: { '.': '。', ':': '：', space: '' },
