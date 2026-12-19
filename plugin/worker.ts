@@ -24,6 +24,7 @@ import type { PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } 
 import { installRelay, RELAY_CFG, RELAY_EXE, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
 import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
+import { asCommand, replacementFor, withoutRelay } from './terminal-launch.ts';
 import { withWindowsDefaults } from './windows-env.ts';
 
 const SERVER = fileURLToPath(new URL('../core/src/server.ts', import.meta.url));
@@ -193,13 +194,30 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
   await setupRelay();
 
+  // New Claude terminals start the real Claude instead of the relay, so Orca gives them its MCP
+  // servers (`terminal-launch.ts`). The hook has 2 s: it uses the last answer of the relay and asks
+  // again in the background when that answer is old. Chats never reach this hook.
+  if (process.platform === 'win32') {
+    claudeFound().catch(() => {});
+    orca.hooks.on('agent.launch.before', (event, next) => {
+      if (event.agent !== 'claude') return next();
+      if (Date.now() - claudeSeen.at > CHECK_MS) claudeFound().catch(() => {});
+      const replacement = replacementFor(claudeSeen.value, process.env.PATH);
+      const command = replacement ? withoutRelay(event.command, relayPath, replacement) : null;
+      if (command === null) return next();
+      // Never the command itself in the log: it may hold the user's first prompt.
+      orca.log(`new Claude terminal: started ${replacement === 'claude' ? 'claude' : 'Claude by its full path'} instead of the relay`);
+      return next({ ...event, command });
+    });
+  }
+
   const show = async () => {
     const s = statusOf(manager.state, t, {
       paused: readPluginState(cfg.dataDir).paused,
       relayProblem: manager.state.kind === 'ready' && Boolean(manager.state.health.relay?.problem),
     });
     try {
-      await orca.host.call('statusBar.update', { id: 'status', text: s.text, tone: s.tone, tooltip: s.tooltip });
+      await orca.host.call('statusBar.update', { id: 'status', text: s.text, icon: s.icon, tone: s.tone, tooltip: s.tooltip });
     } catch (e) {
       orca.log(`status bar: ${(e as Error).message}`);
     }
@@ -276,7 +294,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       settingsProblems: h?.settings?.problems ?? cfg.settingsProblems,
       apiKey: { set: Boolean(apiKey), origin: apiKey ? apiKeyOrigin : null, protection },
       relay: {
-        path: relayPath,
+        path: asCommand(relayPath),
         install: process.platform === 'win32' ? relayInstall.status : 'not-windows',
         ...(relayInstall.detail ? { detail: relayInstall.detail } : {}),
         version: relayCopyVersion,
@@ -425,10 +443,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return panelState();
   });
 
-  // Copies only the relay's path: the panel needs nothing else (review after step 4).
+  // Copies only the relay's path, as the Command setting needs it (review after step 4).
   orca.panels.handle('sr.copy', async () => {
     try {
-      await copyToClipboard(relayPath);
+      await copyToClipboard(asCommand(relayPath));
       return { ok: true };
     } catch (e) {
       return { ok: false, error: (e as Error).message };

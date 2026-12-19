@@ -1,12 +1,21 @@
-// The setup panel (PLAN-plugin.md step 4): four checks, the path for Orca's Command setting with a
-// copy button, the steps in Orca's own words for its UI language, the switches, the translator
-// settings and help. A components panel: Orca draws it with its own controls. It has no network,
-// no Node and no clipboard, so everything goes through the worker (`plugin.request('sr.*')`).
-// Texts come from the worker in Orca's UI language (`plugin/i18n.ts`).
+// The setup panel (PLAN-plugin.md steps 4 and 5c). A components panel: Orca draws it with its own
+// controls. It has no network, no Node and no clipboard, so everything goes through the worker
+// (`plugin.request('sr.*')`). Texts come from the worker in Orca's UI language (`plugin/i18n.ts`).
+//
+// Layout (step 5c, by how often a task comes up): a header with the state in one word; then
+// - Status (daily): the switches, and one line per check (name and short state). A check that is
+//   not fine turns yellow or red, and what to do appears below the list.
+// - Translator (sometimes): language, kind of translator, where it runs, API key; "Save and apply"
+//   and "Test" at the end. Only expert settings are folded away.
+// - Manage (rarely): Orca's Command setting, what to do when something does not work, stored
+//   translations, about the plugin and how to remove it. Each section has its explanation beside
+//   its own button; nothing is folded.
+// Spacing uses one scale: `md` between sections, `sm` inside them, framed boxes with `md` padding.
 
 import {
   atom,
   Badge,
+  Box,
   Button,
   Callout,
   Checkbox,
@@ -15,6 +24,7 @@ import {
   env,
   Heading,
   IconButton,
+  Link,
   Input,
   plugin,
   RadioGroup,
@@ -27,6 +37,8 @@ import {
   Spinner,
   Stack,
   Switch,
+  Tab,
+  Tabs,
   Text,
   Textarea,
   update,
@@ -36,6 +48,10 @@ import type { PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } 
 import { orcaLabels } from './orca-labels.ts';
 
 type Found = { name: string; baseUrl: string; models: string[] };
+
+/** The report form of the repository (`.github/ISSUE_TEMPLATE/bug_report.yml`). */
+const REPORT_URL = 'https://github.com/David-Babracot/solomons-ring/issues/new?template=bug_report.yml';
+type Tone = 'neutral' | 'success' | 'warning' | 'danger';
 
 const strings = atom<StringsAnswer | null>(null);
 const state = atom<PanelState | null>(null);
@@ -50,6 +66,8 @@ const testResult = atom<TestAnswer | null>(null);
 const saveResult = atom<SaveAnswer | null>(null);
 const scan = atom<Found[] | null>(null);
 const apiKeyInput = atom('');
+/** The open tab; null: chosen from the state (Translator while nothing is set up). */
+const tab = atom<string | null>(null);
 
 const format = (text: string, vars: Record<string, string | number> = {}) =>
   text.replace(/\{(\w+)\}/g, (all, name: string) => (name in vars ? String(vars[name]) : all));
@@ -120,6 +138,12 @@ function flash(key: string, text: string, tone: 'success' | 'danger' = 'success'
   flashTimer = setTimeout(() => update(notice, (n) => (n === shown ? null : n)), tone === 'danger' ? 8000 : 4000);
 }
 
+/** The notice of one place (`key`), if any. */
+function Notice({ at }: { at: string }) {
+  const n = read(notice);
+  return n?.key === at ? <Text size="sm" tone={n.tone}>{n.text}</Text> : null;
+}
+
 export function setup(ctx: PanelContext): void {
   let locale = env.locale;
   void loadStrings();
@@ -136,136 +160,282 @@ export function setup(ctx: PanelContext): void {
   ctx.signal.addEventListener('abort', () => clearInterval(timer));
 }
 
-const badge = (ok: boolean | null, label: string) => <Badge tone={ok === null ? 'neutral' : ok ? 'success' : 'danger'}>{label}</Badge>;
+/** A language's name in Orca's UI language ("日本語" in a Japanese Orca), else the English name. */
+function languageName(code: string, english?: string): string {
+  try {
+    return new Intl.DisplayNames([env.locale], { type: 'language' }).of(code) ?? english ?? code;
+  } catch {
+    return english ?? code;
+  }
+}
 
-function Checks({ s }: { s: PanelState }) {
-  const coreOk = s.core.kind === 'ready';
+const fileName = (path: string) => path.split(/[\\/]/).pop() ?? path;
+
+// ---------------------------------------------------------------------------------------------
+// What the state means (shared by the header and the Status tab)
+// ---------------------------------------------------------------------------------------------
+
+interface Facts {
+  core: Tone;
+  translator: Tone;
+  relay: Tone;
+  seen: Tone;
+  relayOk: boolean;
+  seenOk: boolean | null;
+}
+
+function factsOf(s: PanelState): Facts {
   const b = s.backend;
+  // The copy counts only when it also answered with its version (review after step 4).
+  const relayOk = (s.relay.install === 'installed' || s.relay.install === 'current') && s.relay.version !== null;
+  // Green only when the last chat surely used this copy; unknown (an older relay) is neutral.
+  const seenOk = s.seen.lastChatAt === null ? null : s.seen.isCopy === null ? null : s.seen.isCopy;
+  return {
+    core: s.core.kind === 'ready' ? 'success' : s.core.kind === 'failed' ? 'danger' : 'neutral',
+    // Not set up yet: yellow (a task), not red (an error).
+    translator: !b ? 'neutral' : b.notReady === 'unconfigured' ? 'warning' : b.notReady ? 'danger' : b.lastError ? 'danger' : 'success',
+    relay: s.relay.install === 'not-windows' ? 'neutral' : relayOk && s.relay.claude?.found !== false ? 'success' : 'danger',
+    seen: seenOk === null ? (s.seen.lastChatAt === null ? 'warning' : 'neutral') : seenOk ? 'success' : 'warning',
+    relayOk,
+    seenOk,
+  };
+}
+
+/** The state in one word for the header, and its tone. */
+function headline(s: PanelState): { tone: Tone; key: string } {
+  const f = factsOf(s);
+  if (s.core.kind === 'failed') return { tone: 'danger', key: 'head.stopped' };
+  if (s.core.kind === 'starting') return { tone: 'neutral', key: 'head.starting' };
+  if (s.switches.paused) return { tone: 'neutral', key: 'head.paused' };
+  if (s.fresh || s.backend?.notReady) return { tone: 'warning', key: 'head.setup' };
+  if (f.translator !== 'success' || f.relay !== 'success' || s.seen.problem || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
+  return { tone: 'success', key: 'head.ok' };
+}
+
+function Header({ s }: { s: PanelState }) {
+  const h = headline(s);
+  return (
+    <Row gap="sm" align="center">
+      <Text weight="semibold">Solomon's Ring</Text>
+      <Badge tone={h.tone}>{t(h.key)}</Badge>
+    </Row>
+  );
+}
+
+/** The target language of the saved settings, in Orca's language. */
+function targetLanguage(s: PanelState): string {
+  return languageName(s.form.language, s.languages.find((l) => l.code === s.form.language.toLowerCase())?.name);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pieces used in several places
+// ---------------------------------------------------------------------------------------------
+
+/** One check: a coloured dot, the name, and its state in a few words on the right. */
+function CheckLine({ tone, name, value }: { tone: Tone; name: string; value: unknown }) {
+  return (
+    <Row gap="sm" align="center">
+      {/* The dot keeps its width. */}
+      <Box shrink={false}>
+        <Text tone={tone === 'neutral' ? undefined : tone} muted={tone === 'neutral'} size="sm">
+          ●
+        </Text>
+      </Box>
+      <Box grow direction="row" justify="between" gap="sm" wrap>
+        <Text size="sm">{name}</Text>
+        <Text size="sm" muted>
+          {value as never}
+        </Text>
+      </Box>
+    </Row>
+  );
+}
+
+/** The relay's path with a copy button (for Orca's Command setting). */
+function RelayPath({ s }: { s: PanelState }) {
+  return (
+    <Stack gap="xs">
+      <Row gap="xs">
+        <Input label={t('check.relay.path')} labelHidden value={s.relay.path} />
+        <IconButton
+          icon="copy"
+          label={t('check.relay.copy')}
+          onPress={() =>
+            act('copy', async () => {
+              const r = await ask<{ ok: boolean; error?: string }>('sr.copy');
+              if (r.ok) flash('copy', t('check.copied'));
+              else flash('copy', r.error ?? '', 'danger');
+            })
+          }
+        />
+      </Row>
+      <Notice at="copy" />
+    </Stack>
+  );
+}
+
+/** The three steps for Orca's Command setting, in Orca's own words for its UI language. */
+function OrcaSteps() {
+  const labels = orcaLabels(env.locale);
+  return (
+    <Stack gap="xs">
+      <Text size="sm">{t('setup.step1', { settings: labels.settings, agents: labels.agents, claude: labels.claude })}</Text>
+      <Text size="sm">{t('setup.step2', { command: labels.command })}</Text>
+      <Text size="sm">{t('setup.step3')}</Text>
+    </Stack>
+  );
+}
+
+function RestartButton({ variant = 'outline' }: { variant?: 'solid' | 'outline' }) {
+  return (
+    <Button
+      size="sm"
+      variant={variant}
+      icon="refresh"
+      disabled={read(busy) !== null}
+      onPress={() =>
+        act('restart', async () => {
+          const next = await ask<PanelState>('sr.restart', null, 60_000);
+          showState(next);
+          if (next.core.kind === 'ready') flash('restart', t('help.done'));
+          else flash('restart', t('check.core.failed', { reason: next.core.reason ?? '?' }), 'danger');
+        })
+      }
+    >
+      {t('help.restart')}
+    </Button>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status
+// ---------------------------------------------------------------------------------------------
+
+function StatusTab({ s }: { s: PanelState }) {
+  const f = factsOf(s);
+  const b = s.backend;
+  const claude = s.relay.claude;
+  const flip = (change: { paused?: boolean; fold?: boolean }) => act('switch', async () => showState(await ask<PanelState>('sr.switch', change)));
   const stateText = (v: string) => {
     const k = `state.${v}`;
     const out = t(k);
     return out === k ? v : out;
   };
-  // The copy counts only when it also answered with its version (review after step 4).
-  const relayOk = (s.relay.install === 'installed' || s.relay.install === 'current') && s.relay.version !== null;
-  // Green only when the last chat surely used this copy; unknown (an older relay) is neutral.
-  const seenOk = s.seen.lastChatAt === null ? null : s.seen.isCopy === null ? null : s.seen.isCopy;
-  const claude = s.relay.claude;
-  const test = read(testResult);
-  const labels = orcaLabels(env.locale);
+  const notReadyText = (r: string) => {
+    const k = `check.translator.notReady.${r}`;
+    return t(k) === k ? t('check.translator.notReady.incomplete') : t(k);
+  };
+  const openTranslator = (
+    <Row>
+      <Button size="sm" variant="outline" icon="settings" onPress={() => set(tab, 'translator')}>
+        {t('check.openTranslator')}
+      </Button>
+    </Row>
+  );
+
   return (
-    <Stack gap="sm">
-      <Heading level={2}>{t('check.title')}</Heading>
+    <Stack gap="lg">
+      <Box border radius="md" padding="md" gap="md">
+        <Switch label={t('switch.paused')} checked={s.switches.paused} onChange={(v) => void flip({ paused: v })} />
+        <Switch label={t('switch.fold')} checked={s.switches.fold} onChange={(v) => void flip({ fold: v })} />
+      </Box>
 
-      <Row gap="xs">
-        {badge(coreOk, '1')}
-        <Text weight="medium">{t('check.core')}</Text>
-      </Row>
-      <Text size="sm">
-        {s.core.kind === 'ready'
-          ? t('check.core.ok', { version: s.core.version ?? '?' })
-          : s.core.kind === 'failed'
-            ? t('check.core.failed', { reason: s.core.reason ?? '?' })
-            : t('check.core.starting')}
-      </Text>
-
-      <Row gap="xs">
-        {/* Not set up: neutral, not green (review after step 4). */}
-        {badge(b && !b.notReady ? !b.lastError : b?.notReady && b.notReady !== 'unconfigured' ? false : null, '2')}
-        <Text weight="medium">{t('check.translator')}</Text>
-      </Row>
-      {b?.notReady ? (
-        <Text size="sm" tone="warning">{t(`check.translator.notReady.${b.notReady}`) === `check.translator.notReady.${b.notReady}` ? t('check.translator.notReady.incomplete') : t(`check.translator.notReady.${b.notReady}`)}</Text>
-      ) : b ? (
-        <Text size="sm">{t('check.translator.state', { type: b.type, state: stateText(b.state) })}</Text>
-      ) : null}
-      {b?.remote && b.host ? <Text size="sm" tone="warning">{t('check.translator.remote', { host: b.host })}</Text> : null}
-      {b?.lastError && !b.notReady ? <Text size="sm" tone="danger">{b.lastError}</Text> : null}
-      {b?.hint ? <Text size="sm" tone="warning">{b.hint}</Text> : null}
-      <Row gap="xs" wrap>
-        <Button
-          size="sm"
-          variant="outline"
-          icon="play"
-          disabled={!coreOk || Boolean(b?.notReady) || read(busy) !== null}
-          onPress={() =>
-            act('test', async () => {
-              set(testResult, null);
-              set(testResult, await ask<TestAnswer>('sr.test', null, 120_000));
-            })
-          }
-        >
-          {read(busy) === 'test' ? t('check.translator.testing') : t('check.translator.test')}
-        </Button>
-        {read(busy) === 'test' ? <Spinner label={t('check.translator.testing')} labelHidden /> : null}
-      </Row>
-      {test ? (
-        test.ok ? (
-          <Text size="sm" tone="success">{t('check.translator.ok', { ms: test.ms ?? 0, text: test.text ?? '' })}</Text>
-        ) : test.error ? (
-          <Text size="sm" tone="danger">{t('check.translator.fail', { error: test.error })}</Text>
-        ) : (
-          <Text size="sm" tone="danger">{t('check.translator.notTranslated', { status: test.status ?? '?' })}</Text>
-        )
-      ) : null}
-
-      <Row gap="xs">
-        {badge(s.relay.install === 'not-windows' ? null : relayOk, '3')}
-        <Text weight="medium">{t('check.relay')}</Text>
-      </Row>
-      <Text size="sm">
-        {s.relay.install === 'not-windows'
-          ? t('check.relay.notWindows')
-          : relayOk
-            ? t('check.relay.ok', { version: s.relay.version ?? '?' })
-            : s.relay.install === 'no-source'
-              ? t('check.relay.missing', { detail: s.relay.detail ?? '' })
-              : t('check.relay.failed', { detail: s.relay.detail ?? '' })}
-      </Text>
-      {relayOk ? (
-        <Row gap="xs">
-          <Input label={t('check.relay.path')} value={s.relay.path} />
-          <IconButton
-            icon="copy"
-            label={t('check.relay.copy')}
-            onPress={() =>
-              act('copy', async () => {
-                const r = await ask<{ ok: boolean; error?: string }>('sr.copy');
-                if (r.ok) flash('copy', t('check.copied'));
-                else flash('copy', r.error ?? '', 'danger');
-              })
+      <Stack gap="sm">
+        <Heading level={2}>{t('check.list')}</Heading>
+        <Box border radius="md" padding="md" gap="md">
+          <CheckLine
+            tone={f.core}
+            name={t('check.core')}
+            value={s.core.kind === 'ready' ? t('value.coreOk', { version: s.core.version ?? '?' }) : s.core.kind === 'failed' ? t('value.stopped') : t('check.core.starting')}
+          />
+          <CheckLine
+            tone={f.translator}
+            name={t('check.translator')}
+            value={
+              !b ? '—' : t('value.translator', { type: b.type, language: targetLanguage(s), state: b.notReady ? t('head.setup') : b.lastError ? t('value.error') : stateText(b.state) })
             }
           />
-        </Row>
-      ) : null}
-      {read(notice)?.key === 'copy' ? <Text size="sm" tone={read(notice)?.tone}>{read(notice)?.text}</Text> : null}
-      {relayOk && claude ? (
-        claude.found ? (
-          <Text size="sm" muted>{t('check.relay.claude', { program: claude.program ?? '?' })}</Text>
-        ) : (
-          <Text size="sm" tone="danger">{t('check.relay.noClaude')}</Text>
-        )
+          <CheckLine
+            tone={f.relay}
+            name={t('check.relay')}
+            value={
+              s.relay.install === 'not-windows'
+                ? t('value.notWindows')
+                : !f.relayOk
+                  ? t('value.error')
+                  : claude && !claude.found
+                    ? t('value.noClaude')
+                    : t('value.relayOk', { version: s.relay.version ?? '?', program: claude?.program ? fileName(claude.program) : 'claude' })
+            }
+          />
+          <CheckLine
+            tone={f.seen}
+            name={t('check.seen')}
+            value={s.seen.lastChatAt === null ? t('value.never') : <RelativeTime at={s.seen.lastChatAt} format="long" muted />}
+          />
+        </Box>
+        {b?.remote && b.host ? <Text size="sm" tone="warning">{t('check.translator.remote', { host: b.host })}</Text> : null}
+      </Stack>
+
+      {/* What to do, only for the checks that are not fine. */}
+      {s.core.kind === 'failed' ? (
+        <Callout tone="danger" icon="error" title={t('check.core')}>
+          <Stack gap="sm">
+            <Text size="sm">{t('check.core.failed', { reason: s.core.reason ?? '?' })}</Text>
+            <Row>
+              <RestartButton />
+            </Row>
+            <Notice at="restart" />
+          </Stack>
+        </Callout>
       ) : null}
 
-      <Row gap="xs">
-        {badge(seenOk, '4')}
-        <Text weight="medium">{t('check.seen')}</Text>
-      </Row>
+      {b?.notReady ? (
+        <Callout tone={b.notReady === 'unconfigured' ? 'warning' : 'danger'} icon="settings" title={t('check.translator')}>
+          <Stack gap="sm">
+            <Text size="sm">{notReadyText(b.notReady)}</Text>
+            {openTranslator}
+          </Stack>
+        </Callout>
+      ) : b?.lastError ? (
+        <Callout tone="danger" icon="error" title={t('check.translator')}>
+          <Stack gap="sm">
+            <Text size="sm">{b.lastError}</Text>
+            {b.hint ? <Text size="sm">{b.hint}</Text> : null}
+            {openTranslator}
+          </Stack>
+        </Callout>
+      ) : b?.hint ? (
+        <Callout tone="warning" icon="info" title={t('check.translator')}>
+          <Text size="sm">{b.hint}</Text>
+        </Callout>
+      ) : null}
+
+      {s.relay.install !== 'not-windows' && !f.relayOk ? (
+        <Callout tone="danger" icon="error" title={t('check.relay')}>
+          <Text size="sm">
+            {s.relay.install === 'no-source' ? t('check.relay.missing', { detail: s.relay.detail ?? '' }) : t('check.relay.failed', { detail: s.relay.detail ?? '' })}
+          </Text>
+        </Callout>
+      ) : f.relayOk && claude && !claude.found ? (
+        <Callout tone="danger" icon="error" title={t('check.relay')}>
+          <Text size="sm">{t('check.relay.noClaude')}</Text>
+        </Callout>
+      ) : null}
+
       {s.seen.lastChatAt !== null && s.seen.isCopy === false ? (
-        <Text size="sm" tone="warning">{t('check.seen.other', { path: s.seen.path ?? '' })}</Text>
+        <Callout tone="warning" icon="warning" title={t('check.seen')}>
+          <Text size="sm">{t('check.seen.other', { path: s.seen.path ?? '' })}</Text>
+        </Callout>
       ) : s.seen.lastChatAt !== null && s.seen.path === null ? (
-        <Text size="sm" tone="warning">{t('check.seen.old', { version: s.seen.version ?? '?' })}</Text>
-      ) : s.seen.lastChatAt !== null ? (
-        <Text size="sm">
-          {t('check.seen.ok', { version: s.seen.version ?? '?' })} <RelativeTime at={s.seen.lastChatAt} format="long" />
-        </Text>
-      ) : (
-        <Text size="sm">{t('check.seen.never')}</Text>
-      )}
+        <Callout tone="warning" icon="warning" title={t('check.seen')}>
+          <Text size="sm">{t('check.seen.old', { version: s.seen.version ?? '?' })}</Text>
+        </Callout>
+      ) : null}
 
       {s.seen.problem ? (
-        <Callout tone="warning" title={t('problem.title')} icon="warning">
-          <Stack gap="xs">
+        <Callout tone="warning" icon="warning" title={t('problem.title')}>
+          <Stack gap="sm">
             <Text size="sm">{t('problem.body', { kind: s.seen.problem.kind, version: s.seen.problem.version })}</Text>
             <Row>
               <Button size="sm" variant="outline" onPress={() => act('problem', async () => showState(await ask<PanelState>('sr.clearProblem')))}>
@@ -276,34 +446,22 @@ function Checks({ s }: { s: PanelState }) {
         </Callout>
       ) : null}
 
-      {relayOk && !seenOk ? (
-        <Callout tone="accent" title={t('setup.title')} icon="settings">
-          <Stack gap="xs">
-            <Text size="sm">{t('setup.step1', { settings: labels.settings, agents: labels.agents, claude: labels.claude })}</Text>
-            <Text size="sm">{t('setup.step2', { command: labels.command })}</Text>
-            <Text size="sm">{t('setup.step3')}</Text>
-            <Text size="sm" muted>{t('setup.undo', { reset: labels.reset })}</Text>
-            <Text size="sm" muted>{t('setup.terminal')}</Text>
+      {/* First setup: until a chat has run through this copy, the steps for Orca. */}
+      {f.relayOk && !f.seenOk ? (
+        <Callout tone="accent" icon="settings" title={t('setup.title')}>
+          <Stack gap="sm">
+            <RelayPath s={s} />
+            <OrcaSteps />
           </Stack>
         </Callout>
       ) : null}
-      {/* Always visible (review after step 4): what the plugin covers, and how to remove it safely. */}
-      <Text size="sm" muted>{t('setup.scope')}</Text>
-      <Text size="sm" muted>{t('setup.remove', { reset: labels.reset })}</Text>
     </Stack>
   );
 }
 
-function Switches({ s }: { s: PanelState }) {
-  const flip = (change: { paused?: boolean; fold?: boolean }) => act('switch', async () => showState(await ask<PanelState>('sr.switch', change)));
-  return (
-    <Stack gap="sm">
-      <Heading level={2}>{t('switch.title')}</Heading>
-      <Switch label={t('switch.paused')} checked={s.switches.paused} onChange={(v) => void flip({ paused: v })} />
-      <Switch label={t('switch.fold')} checked={s.switches.fold} onChange={(v) => void flip({ fold: v })} />
-    </Stack>
-  );
-}
+// ---------------------------------------------------------------------------------------------
+// Translator
+// ---------------------------------------------------------------------------------------------
 
 /** The server outside this PC that the form names (host and origin), or null. */
 function remoteOf(f: SettingsForm): { host: string; origin: string } | null {
@@ -326,7 +484,7 @@ function originOfUrl(url: string): string | null {
   }
 }
 
-function SettingsSection({ s }: { s: PanelState }) {
+function TranslatorTab({ s }: { s: PanelState }) {
   const f = read(draft) ?? s.form;
   const edit = (change: Partial<SettingsForm>) => {
     // Consent belongs to one server: a new address needs it again (review after step 4).
@@ -343,18 +501,28 @@ function SettingsSection({ s }: { s: PanelState }) {
   const result = read(saveResult);
   const found = read(scan);
   const saving = read(busy) === 'save';
+  const testing = read(busy) === 'test';
+  const test = read(testResult);
   const problems = (result?.problems ?? []).map((p) => (p.startsWith('settings.') ? t(p) : p));
-  return (
-    <Collapsible
-      title={t('settings.title')}
-      defaultOpen={s.fresh || s.backend === null || Boolean(s.backend.notReady) || Boolean(s.backend.lastError) || s.settingsProblems.length > 0}
-    >
-      {s.fresh ? <Text size="sm" tone="warning">{t('settings.fresh')}</Text> : null}
+  const consentBox = host ? (
+    <Callout tone="warning" icon="warning">
       <Stack gap="sm">
+        <Text size="sm">{t('settings.remote', { host })}</Text>
+        <Checkbox label={t('settings.consent')} checked={read(consent)} onChange={(v) => set(consent, v)} />
+      </Stack>
+    </Callout>
+  ) : null;
+
+  return (
+    <Stack gap="lg">
+      {s.fresh ? <Callout tone="warning" icon="info">{t('settings.fresh')}</Callout> : null}
+
+      <Section title={t('settings.language')} note={t('settings.language.note')}>
         <Select
           label={t('settings.language')}
+          labelHidden
           value={other ? '__other' : f.language.toLowerCase()}
-          options={[...s.languages.map((l) => ({ value: l.code, label: `${l.name} (${l.code})` })), { value: '__other', label: t('settings.languageOtherOption') }]}
+          options={[...s.languages.map((l) => ({ value: l.code, label: `${languageName(l.code, l.name)} (${l.code})` })), { value: '__other', label: t('settings.languageOtherOption') }]}
           onChange={(v) => {
             if (v === '__other') set(otherLanguage, true);
             else {
@@ -364,19 +532,24 @@ function SettingsSection({ s }: { s: PanelState }) {
           }}
         />
         {other ? <Input label={t('settings.languageOther')} value={f.language} onChange={(v) => edit({ language: v })} /> : null}
+      </Section>
 
+      <Section title={t('settings.type')}>
         <RadioGroup
           label={t('settings.type')}
+          labelHidden
           value={f.type}
           options={[
-            { value: 'openai-compatible', label: t('settings.type.openai') },
-            { value: 'llama-server', label: t('settings.type.llama') },
+            { value: 'openai-compatible', label: t('settings.type.openai'), description: t('settings.type.openai.note') },
+            { value: 'llama-server', label: t('settings.type.llama'), description: t('settings.type.llama.note') },
           ]}
           onChange={(v) => edit({ type: v === 'openai-compatible' ? 'openai-compatible' : 'llama-server' })}
         />
+      </Section>
 
-        {f.type === 'openai-compatible' ? (
-          <Stack gap="sm">
+      {f.type === 'openai-compatible' ? (
+        <>
+          <Section title={t('settings.where.openai')}>
             <Row gap="xs" wrap>
               <Button
                 size="sm"
@@ -392,17 +565,15 @@ function SettingsSection({ s }: { s: PanelState }) {
               >
                 {read(busy) === 'scan' ? t('settings.scanning') : t('settings.scan')}
               </Button>
+              {found && found.length > 0
+                ? found.map((srv) => (
+                    <Button key={srv.baseUrl} size="sm" variant="ghost" onPress={() => edit({ baseUrl: srv.baseUrl, model: srv.models[0] ?? f.model })}>
+                      {t('settings.scan.use', { name: srv.name })}
+                    </Button>
+                  ))
+                : null}
             </Row>
             {found && found.length === 0 ? <Text size="sm" muted>{t('settings.scan.none')}</Text> : null}
-            {found && found.length > 0 ? (
-              <Row gap="xs" wrap>
-                {found.map((srv) => (
-                  <Button key={srv.baseUrl} size="sm" variant="ghost" onPress={() => edit({ baseUrl: srv.baseUrl, model: srv.models[0] ?? f.model })}>
-                    {t('settings.scan.use', { name: srv.name })}
-                  </Button>
-                ))}
-              </Row>
-            ) : null}
             <Input label={t('settings.baseUrl')} value={f.baseUrl} placeholder="http://127.0.0.1:11434/v1" onChange={(v) => edit({ baseUrl: v })} />
             <Text size="xs" muted>{t('settings.baseUrl.examples')}</Text>
             {(() => {
@@ -418,14 +589,10 @@ function SettingsSection({ s }: { s: PanelState }) {
               ) : null;
             })()}
             <Input label={t('settings.model')} value={f.model} onChange={(v) => edit({ model: v })} />
-            {host ? (
-              <Callout tone="warning" icon="warning">
-                <Stack gap="xs">
-                  <Text size="sm">{t('settings.remote', { host })}</Text>
-                  <Checkbox label={t('settings.consent')} checked={read(consent)} onChange={(v) => set(consent, v)} />
-                </Stack>
-              </Callout>
-            ) : null}
+            {consentBox}
+          </Section>
+
+          <Section title={t('settings.apiKey')}>
             <Text size="sm" muted>
               {s.apiKey.protection === 'unavailable'
                 ? t('settings.apiKey.unavailable')
@@ -437,7 +604,7 @@ function SettingsSection({ s }: { s: PanelState }) {
             </Text>
             {s.apiKey.protection !== 'unavailable' ? (
               <Row gap="xs" wrap>
-                <Input label={t('settings.apiKey')} type="password" value={read(apiKeyInput)} onChange={(v) => set(apiKeyInput, v)} />
+                <Input label={t('settings.apiKey')} labelHidden type="password" value={read(apiKeyInput)} onChange={(v) => set(apiKeyInput, v)} />
                 <Button
                   size="sm"
                   variant="outline"
@@ -462,38 +629,39 @@ function SettingsSection({ s }: { s: PanelState }) {
                 ) : null}
               </Row>
             ) : null}
-            <Collapsible title={t('settings.advanced')}>
-              <Stack gap="xs">
-                <Text size="sm" muted>
-                  {t('settings.extraBody.hint')} <Code>{'{"reasoning_effort": "none"}'}</Code>
-                </Text>
-                <Textarea label={t('settings.extraBody')} rows={3} value={f.extraBody} onChange={(v) => edit({ extraBody: v })} />
-              </Stack>
-            </Collapsible>
-          </Stack>
-        ) : (
-          <Stack gap="sm">
+          </Section>
+
+          <Collapsible title={t('settings.advanced')} description={t('settings.advanced.openai')}>
+            <Stack gap="sm">
+              <Text size="sm" muted>
+                {t('settings.extraBody.hint')} <Code>{'{"reasoning_effort": "none"}'}</Code>
+              </Text>
+              <Textarea label={t('settings.extraBody')} rows={3} value={f.extraBody} onChange={(v) => edit({ extraBody: v })} />
+            </Stack>
+          </Collapsible>
+        </>
+      ) : (
+        <>
+          <Section title={t('settings.where.llama')}>
             <Input label={t('settings.server')} value={f.server} placeholder="C:\llama.cpp\llama-server.exe" onChange={(v) => edit({ server: v })} />
             <Input label={t('settings.modelFile')} value={f.modelFile} onChange={(v) => edit({ modelFile: v })} />
-            <Collapsible title={t('settings.advanced')}>
-              <Stack gap="xs">
-                <Input label={t('settings.draftModel')} value={f.draftModel} onChange={(v) => edit({ draftModel: v })} />
-                <Input label={t('settings.url')} value={f.url} placeholder="http://127.0.0.1:8080" onChange={(v) => edit({ url: v })} />
-              </Stack>
-            </Collapsible>
-            {host ? (
-              <Callout tone="warning" icon="warning">
-                <Stack gap="xs">
-                  <Text size="sm">{t('settings.remote', { host })}</Text>
-                  <Checkbox label={t('settings.consent')} checked={read(consent)} onChange={(v) => set(consent, v)} />
-                </Stack>
-              </Callout>
-            ) : null}
-          </Stack>
-        )}
+            {consentBox}
+          </Section>
+          <Collapsible title={t('settings.advanced')} description={t('settings.advanced.llama')}>
+            <Stack gap="sm">
+              <Input label={t('settings.draftModel')} value={f.draftModel} onChange={(v) => edit({ draftModel: v })} />
+              <Input label={t('settings.url')} value={f.url} placeholder="http://127.0.0.1:8080" onChange={(v) => edit({ url: v })} />
+            </Stack>
+          </Collapsible>
+        </>
+      )}
 
+      <Separator />
+
+      <Stack gap="sm">
         <Row gap="xs" wrap>
           <Button
+            variant="solid"
             icon="check"
             disabled={read(busy) !== null}
             onPress={() =>
@@ -516,11 +684,25 @@ function SettingsSection({ s }: { s: PanelState }) {
           >
             {saving ? t('settings.saving') : t('settings.save')}
           </Button>
-          {saving ? <Spinner label={t('settings.saving')} labelHidden /> : null}
+          <Button
+            variant="outline"
+            icon="play"
+            disabled={s.core.kind !== 'ready' || Boolean(s.backend?.notReady) || read(busy) !== null}
+            onPress={() =>
+              act('test', async () => {
+                set(testResult, null);
+                set(testResult, await ask<TestAnswer>('sr.test', null, 120_000));
+              })
+            }
+          >
+            {testing ? t('check.translator.testing') : t('check.translator.test')}
+          </Button>
+          {saving || testing ? <Spinner label={saving ? t('settings.saving') : t('check.translator.testing')} labelHidden /> : null}
         </Row>
+        {read(draft) ? <Text size="sm" tone="warning">{t('settings.unsaved')}</Text> : null}
         {result && result.ok ? <Text size="sm" tone="success">{t('settings.saved')}</Text> : null}
         {result && !result.ok ? (
-          <Callout tone="danger" title={result.saved ? t('settings.savedNotRunning') : t('settings.notSaved')}>
+          <Callout tone="danger" icon="error" title={result.saved ? t('settings.savedNotRunning') : t('settings.notSaved')}>
             <Stack gap="xs">
               {problems.map((p, i) => (
                 <Text key={String(i)} size="sm">{p}</Text>
@@ -528,8 +710,17 @@ function SettingsSection({ s }: { s: PanelState }) {
             </Stack>
           </Callout>
         ) : null}
+        {test ? (
+          test.ok ? (
+            <Text size="sm" tone="success">{t('check.translator.ok', { ms: test.ms ?? 0, text: test.text ?? '' })}</Text>
+          ) : test.error ? (
+            <Text size="sm" tone="danger">{t('check.translator.fail', { error: test.error })}</Text>
+          ) : (
+            <Text size="sm" tone="danger">{t('check.translator.notTranslated', { status: test.status ?? '?' })}</Text>
+          )
+        ) : null}
         {s.settingsProblems.length > 0 && !result ? (
-          <Callout tone="warning" title={t('tip.problems', { count: s.settingsProblems.length })}>
+          <Callout tone="warning" icon="warning" title={t('tip.problems', { count: s.settingsProblems.length })}>
             <Stack gap="xs">
               {s.settingsProblems.map((p, i) => (
                 <Text key={String(i)} size="sm">{p}</Text>
@@ -539,68 +730,110 @@ function SettingsSection({ s }: { s: PanelState }) {
         ) : null}
         <Text size="xs" muted>{t('settings.file', { file: s.settingsFile })}</Text>
       </Stack>
-    </Collapsible>
-  );
-}
-
-function Help({ s }: { s: PanelState }) {
-  const n = read(notice);
-  return (
-    <Stack gap="sm">
-      <Heading level={2}>{t('help.title')}</Heading>
-      <Row gap="xs" wrap>
-        <Button
-          size="sm"
-          variant="outline"
-          icon="copy"
-          disabled={read(busy) !== null}
-          onPress={() =>
-            act('diag', async () => {
-              const r = await ask<{ ok: boolean; error?: string }>('sr.diagnostics');
-              if (r.ok) flash('help', t('help.diagnostics.done'));
-              else flash('help', r.error ?? '', 'danger');
-            })
-          }
-        >
-          {t('help.diagnostics')}
-        </Button>
-        <Button
-          size="sm"
-          variant="outline"
-          icon="refresh"
-          disabled={read(busy) !== null}
-          onPress={() =>
-            act('restart', async () => {
-              const next = await ask<PanelState>('sr.restart', null, 60_000);
-              showState(next);
-              if (next.core.kind === 'ready') flash('help', t('help.done'));
-              else flash('help', t('check.core.failed', { reason: next.core.reason ?? '?' }), 'danger');
-            })
-          }
-        >
-          {t('help.restart')}
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          icon="delete"
-          disabled={read(busy) !== null}
-          onPress={() =>
-            act('clear', async () => {
-              const r = await ask<{ ok: boolean }>('sr.clearCache');
-              if (r.ok) flash('help', t('help.done'));
-              else flash('help', t('help.failed'), 'danger');
-            })
-          }
-        >
-          {t('help.clearCache')}
-        </Button>
-      </Row>
-      {n?.key === 'help' ? <Text size="sm" tone={n.tone}>{n.text}</Text> : null}
-      <Text size="xs" muted>{t('help.versions', { plugin: s.versions.plugin, core: s.versions.core, relay: s.versions.relay ?? '-' })}</Text>
     </Stack>
   );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Manage
+// ---------------------------------------------------------------------------------------------
+
+/**
+ * One section: a heading (level 2: level 3 is drawn smaller than the text and in capitals), then
+ * its note and its controls, indented under the heading.
+ */
+function Section({ title, note, children }: { title: string; note?: string; children?: unknown }) {
+  return (
+    <Stack gap="sm">
+      <Heading level={2}>{title}</Heading>
+      <Box paddingX="md" gap="md">
+        {note ? <Text size="sm" muted>{note}</Text> : null}
+        {children as never}
+      </Box>
+    </Stack>
+  );
+}
+
+function ManageTab({ s }: { s: PanelState }) {
+  const labels = orcaLabels(env.locale);
+  const st = read(strings);
+  return (
+    <Stack gap="lg">
+      <Section title={t('manage.orca')} note={t('manage.orca.note')}>
+        <RelayPath s={s} />
+        <OrcaSteps />
+        <Text size="sm" muted>{t('setup.undo', { reset: labels.reset })}</Text>
+        <Text size="sm" muted>{t('setup.terminal')}</Text>
+      </Section>
+
+      <Separator />
+
+      <Section title={t('manage.trouble')} note={t('manage.trouble.note')}>
+        <Row gap="xs" wrap>
+          <RestartButton />
+          <Button
+            size="sm"
+            variant="outline"
+            icon="copy"
+            disabled={read(busy) !== null}
+            onPress={() =>
+              act('diag', async () => {
+                const r = await ask<{ ok: boolean; error?: string }>('sr.diagnostics');
+                if (r.ok) flash('restart', t('help.diagnostics.done'));
+                else flash('restart', r.error ?? '', 'danger');
+              })
+            }
+          >
+            {t('help.diagnostics')}
+          </Button>
+        </Row>
+        <Notice at="restart" />
+        <Text size="sm">
+          <Link href={REPORT_URL}>{t('manage.report')}</Link>
+        </Text>
+      </Section>
+
+      <Separator />
+
+      <Section title={t('manage.cache')} note={t('manage.cache.note')}>
+        <Row>
+          <Button
+            size="sm"
+            variant="outline"
+            tone="danger"
+            icon="delete"
+            disabled={read(busy) !== null}
+            onPress={() =>
+              act('clear', async () => {
+                const r = await ask<{ ok: boolean }>('sr.clearCache');
+                if (r.ok) flash('clear', t('help.done'));
+                else flash('clear', t('help.failed'), 'danger');
+              })
+            }
+          >
+            {t('help.clearCache')}
+          </Button>
+        </Row>
+        <Notice at="clear" />
+      </Section>
+
+      <Separator />
+
+      <Section title={t('help.about')}>
+        <Text size="sm" muted>{t('setup.scope')}</Text>
+        <Text size="sm" muted>{t('setup.remove', { reset: labels.reset })}</Text>
+        <Text size="xs" muted>{t('help.versions', { plugin: s.versions.plugin, core: s.versions.core, relay: s.versions.relay ?? '-' })}</Text>
+        {st && (st.source === 'translated' || (st.source === 'user' && !['en', 'ja'].includes(env.locale.slice(0, 2).toLowerCase()))) ? (
+          <Text size="xs" muted>{t('panel.translatedStrings', { file: st.userFile })}</Text>
+        ) : null}
+      </Section>
+    </Stack>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The panel
+// ---------------------------------------------------------------------------------------------
 
 export default function Panel() {
   const st = read(strings);
@@ -613,20 +846,23 @@ export default function Panel() {
       </Stack>
     );
   }
+  // Nothing set up yet: the Translator tab first.
+  const current = read(tab) ?? (s.fresh || s.backend?.notReady === 'unconfigured' ? 'translator' : 'status');
   return (
-    <Stack gap="md">
-      <Text size="sm" muted>{t('panel.intro')}</Text>
+    <Stack gap="lg">
+      <Header s={s} />
       {err ? <Callout tone="danger">{t('panel.noWorker', { error: err })}</Callout> : null}
-      <Checks s={s} />
-      <Separator />
-      <Switches s={s} />
-      <Separator />
-      <SettingsSection s={s} />
-      <Separator />
-      <Help s={s} />
-      {st.source === 'translated' || (st.source === 'user' && !['en', 'ja'].includes(env.locale.slice(0, 2).toLowerCase())) ? (
-        <Text size="xs" muted>{t('panel.translatedStrings', { file: st.userFile })}</Text>
-      ) : null}
+      <Tabs label="Solomon's Ring" value={current} onChange={(v) => set(tab, v)}>
+        <Tab value="status" label={t('tab.status')}>
+          <StatusTab s={s} />
+        </Tab>
+        <Tab value="translator" label={t('tab.translator')}>
+          <TranslatorTab s={s} />
+        </Tab>
+        <Tab value="manage" label={t('tab.manage')}>
+          <ManageTab s={s} />
+        </Tab>
+      </Tabs>
     </Stack>
   );
 }

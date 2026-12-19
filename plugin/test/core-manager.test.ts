@@ -139,14 +139,16 @@ test('status bar: the text and the tone follow the state, in the language of the
   const failed = statusOf({ kind: 'failed', reason: 'x' }, t);
   assert.deepEqual([failed.tone, failed.tooltip.split('\n')[0]], ['danger', 'The translation service does not run: x']);
   const ok = statusOf({ kind: 'ready', health: core('1.0.0', { backend: { type: 'llama-server', state: 'ready', remote: false } }) }, t);
-  assert.deepEqual([ok.tone, ok.text], ['success', "Solomon's Ring"]);
+  assert.deepEqual([ok.tone, ok.text, ok.icon], ['success', 'Solomon', 'book']);
   assert.match(ok.tooltip, /Translator: llama-server \(ready\)/);
   const warn = statusOf({ kind: 'ready', health: core('1.0.0', { backend: { type: 'openai-compatible', state: 'error', remote: true, last_error: 'answered 401' } }) }, t);
-  assert.equal(warn.tone, 'warning');
+  assert.deepEqual([warn.tone, warn.icon], ['warning', 'warning']);
+  assert.equal(failed.icon, 'error');
   assert.match(warn.tooltip, /Reply text leaves this PC/);
   assert.match(warn.tooltip, /answered 401/);
   const paused = statusOf({ kind: 'ready', health: core('1.0.0') }, t, { paused: true });
-  assert.deepEqual([paused.tone, paused.text], ['neutral', "Solomon's Ring (paused)"]);
+  // Step 5c: while paused, gray with the pause icon, and still the name.
+  assert.deepEqual([paused.tone, paused.text, paused.icon], ['neutral', 'Solomon', 'pause']);
   assert.equal(statusOf({ kind: 'ready', health: core('1.0.0') }, t, { relayProblem: true }).tone, 'warning');
   // Not set up (core 0.12): a warning that says so, not green.
   const fresh = statusOf({ kind: 'ready', health: core('1.0.0', { translate_ready: false, not_ready: 'unconfigured', backend: { state: 'off', type: 'llama-server' } }) }, t);

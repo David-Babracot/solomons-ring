@@ -3,7 +3,8 @@
 // diagnostics text (versions, settings, recent events; never conversation text).
 
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 
 /** Puts text on the Windows clipboard with `clip.exe` (UTF-16 with a byte order mark keeps any script). */
@@ -52,7 +53,7 @@ export async function scanServers(fetchFn: typeof fetch = fetch, known = KNOWN_S
   const found = await Promise.all(
     known.map(async (s): Promise<FoundServer | null> => {
       try {
-        const r = await fetchFn(`${s.baseUrl}/models`, { signal: AbortSignal.timeout(1500) });
+        const r = await fetchFn(`${s.baseUrl}/models`, { signal: AbortSignal.timeout(1500), redirect: 'error' });
         if (!r.ok) return null;
         const json: any = await r.json();
         const models = Array.isArray(json?.data) ? json.data.map((m: any) => String(m?.id ?? '')).filter(Boolean) : [];
@@ -98,14 +99,38 @@ export function findClaude(exe: string): Promise<FoundClaude | null> {
   });
 }
 
-/** The last `n` lines of a text file, or a note that it is missing. */
-export function lastLines(file: string, n: number): string {
+const TAIL_BYTES = 64 * 1024;
+
+/** The lines in the last 64 KB of a file (without the first one when it is cut), or null. */
+function tailLines(file: string): string[] | null {
+  let fd: number | undefined;
   try {
-    const lines = readFileSync(file, 'utf8').split(/\r?\n/).filter((l) => l.trim() !== '');
-    return lines.slice(-n).join('\n');
+    fd = openSync(file, 'r');
+    const size = fstatSync(fd).size;
+    const from = Math.max(0, size - TAIL_BYTES);
+    const buf = Buffer.alloc(size - from);
+    const read = readSync(fd, buf, 0, buf.length, from);
+    const lines = buf.toString('utf8', 0, read).split(/\r?\n/);
+    if (from > 0) lines.shift();
+    return lines.filter((l) => l.trim() !== '');
   } catch {
-    return `(no file ${file})`;
+    return null;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
   }
+}
+
+/**
+ * The last `n` lines of a log, or a note that it is missing. Only the end of the file is read;
+ * a log that was just rotated is filled up from its older part (`<file>.1`).
+ */
+export function lastLines(file: string, n: number): string {
+  let lines = tailLines(file);
+  if (lines === null || lines.length < n) {
+    const older = tailLines(`${file}.1`);
+    if (older) lines = [...older, ...(lines ?? [])];
+  }
+  return lines === null ? `(no file ${file})` : lines.slice(-n).join('\n');
 }
 
 export interface DiagnosticsInput {
@@ -168,11 +193,31 @@ export function settingsForReport(text: string): string {
 }
 
 /**
+ * The user's home folder becomes `%USERPROFILE%` (step 5c): a report on GitHub is public, and
+ * the folder holds the Windows user name. Plain paths, forward slashes and the doubled
+ * backslashes of JSON are all replaced; case is ignored, as Windows does.
+ */
+export function hideHome(text: string, home: string): string {
+  const h = home.replace(/[\\/]+$/, '');
+  if (h.length < 4) return text;
+  const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const forms = [h, h.replace(/\\/g, '/'), h.replace(/\\/g, '\\\\')];
+  let out = text;
+  for (const f of forms) out = out.replace(new RegExp(esc(f), 'gi'), '%USERPROFILE%');
+  return out;
+}
+
+/**
  * Text for a bug report. It holds versions, the settings from an allowlist (`settingsForReport`),
  * the core's health and the last lines of `core.log` and `relay.log`, which hold events and
- * numbers, never conversation text. It holds paths of this PC, and the panel says so.
+ * numbers, never conversation text. Paths of this PC stay, but the home folder (with the user
+ * name) is shown as `%USERPROFILE%`.
  */
-export function diagnosticsText(d: DiagnosticsInput): string {
+export function diagnosticsText(d: DiagnosticsInput, home: string = homedir()): string {
+  return hideHome(diagnosticsRaw(d), home);
+}
+
+function diagnosticsRaw(d: DiagnosticsInput): string {
   let settings: string;
   try {
     settings = settingsForReport(readFileSync(d.settingsFile, 'utf8'));

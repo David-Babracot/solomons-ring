@@ -11,7 +11,7 @@ import { loadConfig } from '../../core/src/config.ts';
 import { format, loadStrings, primaryOf, safeLocale } from '../i18n.ts';
 import { orcaLabels } from '../panel/orca-labels.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings, type SettingsForm } from '../settings-form.ts';
-import { diagnosticsText, scanServers, settingsForReport } from '../support.ts';
+import { diagnosticsText, hideHome, lastLines, scanServers, settingsForReport } from '../support.ts';
 
 const ROOT = fileURLToPath(new URL('../..', import.meta.url));
 const tmp = (p: string) => mkdtempSync(join(tmpdir(), p));
@@ -189,6 +189,14 @@ test('diagnostics (review after step 4): settings from an allowlist, no secrets'
   assert.equal(settingsForReport('{ nope'), '(the settings file is not valid JSON)');
 });
 
+test('diagnostics (step 5c): the home folder with the user name is hidden in every form', () => {
+  const home = 'C:' + '\\Users\\Alice'; // synthetic; privacy-check: allow
+  const text = `a ${home}\\x b ${home.replace(/\\/g, '/')}/y c ${JSON.stringify(home + '\\z')} d c:\\users\\alice\\w`; // privacy-check: allow
+  const out = hideHome(text, home);
+  assert.doesNotMatch(out, /alice/i);
+  assert.equal(out.match(/%USERPROFILE%/g)?.length, 4);
+});
+
 test('strings (review after step 4): a locale that is not a tag never reaches a file name', async () => {
   const root = tmp('sr-trav-');
   mkdirSync(join(root, 'plugin', 'locales'), { recursive: true });
@@ -229,4 +237,23 @@ test('diagnostics: versions, settings, health and the last log lines', () => {
   assert.match(text, /line 49/);
   assert.doesNotMatch(text, /line 9\n/);
   assert.match(text, /no file .*relay\.log/);
+});
+
+test('scan: a redirect of a local server is not followed', async () => {
+  const seen: unknown[] = [];
+  await scanServers((async (_url: string, init: RequestInit) => {
+    seen.push(init.redirect);
+    throw new TypeError('redirect');
+  }) as unknown as typeof fetch);
+  assert.ok(seen.length > 0 && seen.every((r) => r === 'error'));
+});
+
+test('diagnostics: the end of a large log, filled up from the part that was put aside', () => {
+  const log = join(tmp('sr-tail-'), 'core.log');
+  assert.equal(lastLines(log, 3), `(no file ${log})`);
+  writeFileSync(log, Array.from({ length: 50_000 }, (_, i) => `line ${i}`).join('\n'));
+  assert.equal(lastLines(log, 3), 'line 49997\nline 49998\nline 49999');
+  writeFileSync(`${log}.1`, 'old 1\nold 2\n');
+  writeFileSync(log, 'new 1\n');
+  assert.equal(lastLines(log, 2), 'old 2\nnew 1');
 });

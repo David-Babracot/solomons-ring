@@ -164,15 +164,22 @@ export class CoreManager {
 /** A text of the plugin's string files (`plugin/i18n.ts`), with its `{name}` parts filled. */
 export type Translate = (key: string, vars?: Record<string, string | number>) => string;
 
-/** The text and the tone of the status bar item for a state, in the user's language. */
+/**
+ * The status bar item (step 5c): the icon `book` (a dictionary: Orca has no translate icon),
+ * `pause` while paused, `warning` or `error`; the short name, also while paused; the tone; the
+ * full name and the details in the tooltip.
+ */
+export type StatusIcon = 'book' | 'pause' | 'warning' | 'error';
+
+/** The text, the icon and the tone of the status bar item for a state, in the user's language. */
 export function statusOf(
   s: CoreState,
   t: Translate,
   extra: { paused?: boolean; relayProblem?: boolean } = {},
-): { text: string; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string } {
+): { text: string; icon: StatusIcon; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string } {
   const open = t('tip.open');
-  if (s.kind === 'starting') return { text: t('status.starting'), tone: 'neutral', tooltip: `${t('tip.starting')}\n${open}` };
-  if (s.kind === 'failed') return { text: t('status.failed'), tone: 'danger', tooltip: `${t('tip.failed', { reason: s.reason })}\n${open}` };
+  if (s.kind === 'starting') return { text: t('status.starting'), icon: 'book', tone: 'neutral', tooltip: `${t('tip.starting')}\n${open}` };
+  if (s.kind === 'failed') return { text: t('status.failed'), icon: 'error', tone: 'danger', tooltip: `${t('tip.failed', { reason: s.reason })}\n${open}` };
   const h = s.health;
   const b = h.backend ?? {};
   const state = b.state ? t(`state.${b.state}`) : '?';
@@ -187,6 +194,6 @@ export function statusOf(
   if (extra.paused) lines.unshift(t('tip.paused'));
   lines.push(open);
   const warn = notReady || Boolean(b.last_error) || Boolean(h.settings?.problems?.length) || Boolean(s.note) || Boolean(extra.relayProblem);
-  if (extra.paused) return { text: t('status.paused'), tone: 'neutral', tooltip: lines.join('\n') };
-  return { text: warn ? t('status.warn') : t('status.ready'), tone: warn ? 'warning' : 'success', tooltip: lines.join('\n') };
+  if (extra.paused) return { text: t('status.paused'), icon: 'pause', tone: 'neutral', tooltip: lines.join('\n') };
+  return { text: warn ? t('status.warn') : t('status.ready'), icon: warn ? 'warning' : 'book', tone: warn ? 'warning' : 'success', tooltip: lines.join('\n') };
 }

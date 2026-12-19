@@ -2,8 +2,9 @@
   "manifestVersion": 2,
   "id": "solomons-ring",
   "name": "Solomon's Ring",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Read the English replies of coding agents in your own language, translated on your PC.",
+  "icon": "assets/icon-256.png",
   "engines": {
     "orca": ">=1.4.290"
   },
@@ -15,7 +16,7 @@
       {
         "id": "setup",
         "title": "Solomon's Ring",
-        "icon": "globe",
+        "icon": "book",
         "entry": "plugin/panel/panel.tsx",
         "ui": "components"
       }
@@ -23,8 +24,8 @@
     "statusBarItems": [
       {
         "id": "status",
-        "text": "Solomon's Ring",
-        "icon": "globe",
+        "text": "Solomon",
+        "icon": "book",
         "tooltip": "Solomon's Ring: starting",
         "command": "solomons-ring.openSidebar"
       }
@@ -54,6 +55,11 @@
       {
         "id": "solomons-ring.clearCache",
         "title": "Solomon's Ring: Clear the stored translations"
+      }
+    ],
+    "hooks": [
+      {
+        "event": "agent.launch.before"
       }
     ],
     "mcpServers": [
