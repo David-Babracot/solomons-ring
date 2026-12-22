@@ -61,6 +61,27 @@ export function contextWith(context: string, before: string): string {
   return before ? `${context} The text directly before this one, for reference only: "${before}"` : context;
 }
 
+/**
+ * Puts a neutral name (`UI_1`, `UI_2`, …) in place of each code span of `spans`. A translator
+ * copies such a name, but it translates an English label in backticks: `Excluded domains` became
+ * 「除外ドメイン」, so the check failed twice and the paragraph stayed English (2026-12-22).
+ */
+export function maskCodeSpans(text: string, spans: string[]): { text: string; names: Map<string, string> } {
+  let prefix = 'UI_';
+  while (text.includes(prefix)) prefix += '_';
+  const names = new Map<string, string>();
+  for (const span of spans) if (!names.has(span)) names.set(span, '`' + prefix + (names.size + 1) + '`');
+  return { text: text.replace(/`[^`\n]+`/g, (s) => names.get(s) ?? s), names };
+}
+
+export function unmaskCodeSpans(text: string, names: Map<string, string>): string {
+  let out = text;
+  for (const [span, name] of names) out = out.split(name).join(span);
+  return out;
+}
+
+const lostCodeSpans = (hard: string[]) => hard.filter((h) => h.startsWith('code span lost: ')).map((h) => h.slice('code span lost: '.length));
+
 /** One piece as the translator gets it. */
 export interface Piece {
   src: string;
@@ -74,6 +95,9 @@ export interface Piece {
 /**
  * Translates one piece with a back end: protects the terms, checks the result, and tries once more
  * after a hard failure. The second try also leaves out the text before, in case it caused the error.
+ * When the first try changed a code span, the second try gets neutral names in place of the code
+ * spans and puts them back afterwards (core 0.17.1): with the same text, PLaMo (temperature 0)
+ * gave the same changed span again.
  */
 export async function translateChecked(
   backend: Pick<Backend, 'attempts' | 'translate'>,
@@ -91,9 +115,11 @@ export async function translateChecked(
   for (const [i, f] of backend.attempts(p.form).entries()) {
     signal?.throwIfAborted();
     const context = i === 0 ? contextWith(p.context, p.before) : p.context;
-    const c = await backend.translate({ text: guarded.text, from: 'en', to, context, glossary: p.entries, form: f, maxTokens, signal });
+    const lost = last ? lostCodeSpans(last.hard) : [];
+    const masked = lost.length ? maskCodeSpans(guarded.text, p.src.match(/`[^`\n]+`/g) ?? []) : undefined;
+    const c = await backend.translate({ text: masked?.text ?? guarded.text, from: 'en', to, context, glossary: p.entries, form: f, maxTokens, signal });
     onCall(c);
-    let out = unprotect(c.text, guarded.spans);
+    let out = unprotect(masked ? unmaskCodeSpans(c.text, masked.names) : c.text, guarded.spans);
     if (p.form === 'plain') out = lang.finishPlain(out);
     last = { out, ...check(p.src, out, p.entries, c.truncated, lang) };
     if (last.hard.length === 0) return last;

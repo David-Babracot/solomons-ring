@@ -117,18 +117,20 @@ test('engine (generic): German target, no skipping, sentences joined with a spac
   const t = fakeDe();
   const cfg = { ...config, language: 'de', commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt'), maxPieceChars: 40 };
   const e = new Engine(cfg, new Store(':memory:'), t, () => {});
-  const r = await e.translate({ text: '# Title\n\nこれは Orca の日本語の文です。\n\nFirst sentence here. Second sentence here. Third one.\n\nA `FAIL` case.' });
+  const r = await e.translate({ text: '# Title\n\nこれは Orca の日本語の文です。\n\nFirst sentence here. Second sentence here. Third one.\n\nA FAIL `case`.' });
   // Text in Japanese is not "already German": it goes to the translator too.
   assert.equal(r.skipped, 0);
   // The long paragraph is two pieces (40 characters at most), joined with a space.
   assert.equal(
     r.text,
-    '# DE:Title\n\nDE:これは Orca の日本語の文です。\n\nDE:First sentence here. DE:Second sentence here. Third one.\n\n[not translated] A `FAIL` case.',
+    '# DE:Title\n\nDE:これは Orca の日本語の文です。\n\nDE:First sentence here. DE:Second sentence here. Third one.\n\n[not translated] A FAIL `case`.',
   );
   assert.equal(r.status, 'partial');
   assert.deepEqual([t.requests[0].to, t.requests[0].context], ['de', de.chatContext]);
-  // `kaputt` lost the code span: a hard failure, so one retry, then the mark.
-  assert.equal(t.calls.filter((c) => c.includes('FAIL')).length, 2);
+  // `kaputt` lost the code span: a hard failure, so one retry with a neutral name in place of the
+  // code span (core 0.17.1), then the mark.
+  const tries = t.calls.filter((c) => c.includes('FAIL'));
+  assert.deepEqual(tries, ['A FAIL `case`.', 'A FAIL `UI_1`.']);
 });
 
 test('engine: the Japanese profile is the one of the default settings', async () => {
