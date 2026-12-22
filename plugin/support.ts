@@ -81,7 +81,11 @@ export interface FoundClaude {
   found: boolean;
   /** `exe`: claude.exe; `shim`: the target of an npm or pnpm claude.cmd. */
   kind?: string;
+  /** For display: the script of an npm installation, else the program. */
   program?: string;
+  /** The program to start and, for an npm installation, the script that it runs (plugin 0.7.0). */
+  exe?: string;
+  target?: string;
 }
 
 /** What the relay copy would start as Claude Code (relay 0.8.0 and newer), or null. */
@@ -91,7 +95,11 @@ export function findClaude(exe: string): Promise<FoundClaude | null> {
     execFile(exe, ['--solomons-ring-find-claude'], { timeout: 5000, windowsHide: true }, (err, stdout) => {
       try {
         const v = JSON.parse(String(stdout ?? '').trim());
-        resolve(!err && typeof v?.found === 'boolean' ? { found: v.found, kind: v.kind, program: v.target ?? v.program } : null);
+        resolve(
+          !err && typeof v?.found === 'boolean'
+            ? { found: v.found, kind: v.kind, program: v.target ?? v.program, ...(typeof v.program === 'string' ? { exe: v.program } : {}), ...(typeof v.target === 'string' ? { target: v.target } : {}) }
+            : null,
+        );
       } catch {
         resolve(null);
       }

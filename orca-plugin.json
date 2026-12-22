@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "solomons-ring",
   "name": "Solomon's Ring",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Read the English replies of coding agents in your own language, translated on your PC.",
   "icon": "assets/icon-256.png",
   "engines": {
@@ -31,6 +31,10 @@
       }
     ],
     "commands": [
+      {
+        "id": "solomons-ring.checkLast",
+        "title": "Solomon's Ring: Check the translation of the latest reply"
+      },
       {
         "id": "solomons-ring.openSidebar",
         "title": "Solomon's Ring: Open the right sidebar (setup panel)",

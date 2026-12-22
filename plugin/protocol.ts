@@ -56,6 +56,12 @@ export interface PanelState {
     problem: { at: number; kind: string; version: string } | null;
   };
   switches: { paused: boolean; fold: boolean };
+  /**
+   * The translation check, so that the panel sees a change that it did not make itself: the last
+   * job, a count that changes when the list and the texts in the panel are old (the stored
+   * translations were cleared, or the core restarted), and when the command asked to choose a reply.
+   */
+  check: { id: string | null; state: CheckStatus['state']; clears: number; askedAt: number | null };
 }
 
 export interface StringsAnswer {
@@ -72,6 +78,78 @@ export interface TestAnswer {
   ms?: number;
   status?: string;
   error?: string;
+}
+
+/** Recent translated blocks of one chat that belong together (the translation check, plugin 0.7.0). */
+export interface CheckGroup {
+  key: string;
+  ids: string[];
+  session: string;
+  folder: string;
+  /** Time of the newest and of the oldest record. */
+  at: number;
+  oldest: number;
+  pieces: number;
+  shown: number;
+  first: string;
+}
+
+/** `clears`: the count of `PanelState.check` for which this list was read. */
+export interface CheckGroupsAnswer {
+  groups: CheckGroup[];
+  error?: string;
+  clears: number;
+}
+
+export interface CheckFinding {
+  piece: string;
+  problem: 'meaning' | 'unclear';
+  english: string;
+  shown: string;
+  explanation: string;
+  /** False: the explanation is the checker's English (no local translator, or it failed). */
+  explanationTranslated: boolean;
+  proposed: string;
+  /** The proposal changes code spans or protected names. */
+  warning: boolean;
+  /**
+   * The short form of the finding (plugin 0.7.0, UX review): the English phrase, the wrong part of
+   * the shown translation, and the better part. Empty when the checker's phrase is not found in
+   * the texts.
+   */
+  englishPhrase: string;
+  shownPhrase: string;
+  betterPhrase: string;
+  /** Where the piece sits: it ends with a question, it is the last checked piece, or elsewhere. */
+  position: 'question' | 'last' | 'other';
+}
+
+export interface CheckResult {
+  checked: number;
+  /** Older pieces above the size limit. */
+  omitted: number;
+  notShown: number;
+  /** Entries of Claude's answer that could not be used. */
+  dropped: number;
+  findings: CheckFinding[];
+  ms: number;
+  usage?: { input: number; output: number; cacheWrite: number; cacheRead: number };
+}
+
+export interface CheckStatus {
+  id?: string;
+  state: 'none' | 'running' | 'done' | 'failed' | 'cancelled';
+  startedAt?: number;
+  /** A fixed code (`timeout`, `claude-not-found`, …), never text from Claude. */
+  reason?: string;
+  result?: CheckResult;
+  /** What this job checks: the panel shows this beside the result, not its current choice. */
+  source?: { folder: string; at: number; first: string };
+  /**
+   * `running`: a check runs already; `stopping`: a stopped one still ends; `maintenance`: the stored
+   * translations are being cleared, or the translation service restarts.
+   */
+  refused?: 'running' | 'stopping' | 'maintenance';
 }
 
 export interface SaveAnswer {

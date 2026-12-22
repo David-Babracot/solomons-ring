@@ -20,10 +20,14 @@ import { knownLanguages } from '../core/src/languages/index.ts';
 import { VERSION } from '../core/src/version.ts';
 import { CoreManager, statusOf, type Health } from './core-manager.ts';
 import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, type Strings } from './i18n.ts';
-import type { PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
+import type { CheckGroupsAnswer, CheckStatus, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
 import { installRelay, RELAY_CFG, RELAY_EXE, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
 import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
+import { check as checkTranslation } from '../core/src/checks.ts';
+import { profileFor } from '../core/src/languages/index.ts';
+import { CheckJobs, groupRecords, suggestionText, type RecentRecord, type RecentSummary } from './check-job.ts';
+import { findClaudeLaunch, runCheck } from './claude-check.ts';
 import { asCommand, replacementFor, withoutRelay } from './terminal-launch.ts';
 import { withWindowsDefaults } from './windows-env.ts';
 
@@ -37,8 +41,11 @@ const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const RELAY_LOCAL = join(PLUGIN_ROOT, 'relay', 'dist-local', 'win32-x64', RELAY_EXE);
 const RELAY_SOURCE = existsSync(RELAY_LOCAL) ? RELAY_LOCAL : join(PLUGIN_ROOT, 'relay', 'dist', 'win32-x64', RELAY_EXE);
 const CHECK_MS = 30_000;
+/** The model of the translation check (DESIGN-translation-check.md section 6.2). */
+const CHECK_MODEL = 'sonnet';
 
 let timer: NodeJS.Timeout | undefined;
+let disposeChecks: (() => void) | undefined;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const sameFile = (a: string, b: string) => a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
@@ -101,11 +108,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  /** A time limit, and the cancel of the caller when there is one. */
+  const within = (timeoutMs: number, signal?: AbortSignal) => (signal ? AbortSignal.any([AbortSignal.timeout(timeoutMs), signal]) : AbortSignal.timeout(timeoutMs));
+
   /** The core's health; with the token, so it holds the details (core 0.13). */
-  const health = async (): Promise<Health | undefined> => {
+  const health = async (signal?: AbortSignal): Promise<Health | undefined> => {
     const token = readToken();
     try {
-      const r = await fetch(`${base()}/health`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: AbortSignal.timeout(2000) });
+      const r = await fetch(`${base()}/health`, { headers: token ? { Authorization: `Bearer ${token}` } : {}, signal: within(2000, signal) });
       return r.ok ? ((await r.json()) as Health) : { name: 'unknown' };
     } catch {
       return undefined;
@@ -113,14 +123,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   /** A request with the core's token; status 0 when the core does not answer. */
-  const request = async (path: string, body: unknown, timeoutMs = 5000): Promise<{ status: number; json: any }> => {
+  const request = async (path: string, body: unknown, timeoutMs = 5000, signal?: AbortSignal): Promise<{ status: number; json: any }> => {
     const token = readToken();
     try {
       const r = await fetch(`${base()}${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
         body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
+        signal: within(timeoutMs, signal),
       });
       let json: any;
       try {
@@ -241,12 +251,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
 
   /** Reads the settings and the key again, rewrites the relay settings, restarts the core. */
-  const reloadAndRestart = async () => {
-    await readKey();
-    cfg = loadConfig(process.env);
-    writeRelaySettings();
-    return restartCore();
-  };
+  const reloadAndRestart = () =>
+    // The core's records end with it, and the language may change: a running check stops, and no
+    // new one starts before the restart has ended.
+    checks.maintain(async () => {
+      await readKey();
+      cfg = loadConfig(process.env);
+      writeRelaySettings();
+      return restartCore();
+    });
 
   // ---------------------------------------------------------------------------------------------
   // The setup panel
@@ -309,6 +322,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         problem: seen?.problem ?? null,
       },
       switches: (({ paused, fold }) => ({ paused, fold }))(readPluginState(cfg.dataDir)),
+      check: { ...checks.brief(), askedAt: checkAskedAt },
     };
   };
 
@@ -489,7 +503,92 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
   );
 
-  orca.panels.handle('sr.clearCache', async () => ({ ok: (await request('/cache/clear', {})).status === 200 }));
+  /** Clears the stored translations: also the check, which keeps a copy of its texts here. */
+  const clearStored = () => {
+    checkAskedAt = null;
+    return checks.clear(async () => (await request('/cache/clear', {})).status);
+  };
+  orca.panels.handle('sr.clearCache', async () => ({ ok: (await clearStored()) === 200 }));
+
+  // The translation check of the panel (plugin 0.7.0, DESIGN-translation-check.md version 3):
+  // `sr.check.groups` lists the recent replies, `sr.check.start` starts one check in the
+  // background, the panel follows it with `sr.check.status`, `sr.check.cancel` stops it. Only
+  // `sr.check.start` sends text to Claude, and only the records that the panel names.
+  const getCore = async (path: string, timeoutMs = 5000, signal?: AbortSignal): Promise<{ status: number; json: any }> => {
+    const token = readToken();
+    // The records hold reply text: never without the token.
+    if (!token) return { status: 401, json: undefined };
+    try {
+      const r = await fetch(`${base()}${path}`, { headers: { Authorization: `Bearer ${token}` }, signal: within(timeoutMs, signal) });
+      return { status: r.status, json: await r.json().catch(() => undefined) };
+    } catch {
+      return { status: 0, json: undefined };
+    }
+  };
+  const checks = new CheckJobs({
+    language: () => {
+      const lang = profileFor(cfg.language);
+      return { name: lang.name, hardProblems: (src, proposed) => checkTranslation(src, proposed, [], false, lang).hard };
+    },
+    fetchRecord: async (id, signal) => {
+      const r = await getCore(`/recent/${encodeURIComponent(id)}`, 5000, signal);
+      if (r.status === 200 && Array.isArray(r.json?.pieces)) return r.json as RecentRecord;
+      return r.status === 0 ? 'no-core' : 'records-expired';
+    },
+    run: async ({ system, prompt, schema, signal }) => {
+      const found = await findClaudeLaunch(relayPath, signal);
+      if (!found.ok) return { ok: false, reason: found.reason };
+      const r = await runCheck({ launch: found.launch, model: CHECK_MODEL, system, prompt, schema, timeoutMs: 120_000, signal });
+      orca.log(`translation check: ${r.ok ? 'answer' : r.reason} after ${r.ms} ms`);
+      return { ok: r.ok, reason: r.reason, structured: r.structured, usage: r.usage, ended: r.ended };
+    },
+    translate: async (texts, signal) => {
+      // Only this version surely knows `store: false`; an older core would store the text.
+      if ((await health(signal))?.version !== VERSION) return null;
+      const r = await request('/translate/items', { items: texts, session: 'translation-check', store: false, deadline_ms: 60_000 }, 70_000, signal);
+      if (r.status !== 200 || !Array.isArray(r.json?.items)) return null;
+      return (r.json.items as Array<{ text: string; translated: boolean }>).map((i) => (i.translated ? i.text : null));
+    },
+    report: (counts) => {
+      void request('/events', { counts }).catch(() => {});
+    },
+  });
+  disposeChecks = () => checks.dispose();
+
+  const checkGroupsNow = async (): Promise<CheckGroupsAnswer> => {
+    const before = checks.brief().clears;
+    const r = await getCore('/recent');
+    const { clears } = checks.brief();
+    // Read around a clear: the list may still hold old texts. The end of the clear changes the
+    // count, so the panel loads the list again.
+    if (clears !== before || (checks.maintenance && r.status === 200)) return { groups: [], clears };
+    if (r.status !== 200 || !Array.isArray(r.json?.records)) return { groups: [], error: r.status === 0 ? 'no-core' : `http-${r.status}`, clears };
+    return { groups: groupRecords(r.json.records as RecentSummary[]), clears };
+  };
+  /**
+   * When the command asked the person to choose a reply: the panel then opens its check tab and
+   * says so (`sr.check.seen`), so that a panel that opens later does not do it again.
+   */
+  let checkAskedAt: number | null = null;
+  orca.panels.handle('sr.check.seen', async (input) => {
+    if (isObject(input) && input.at === checkAskedAt) checkAskedAt = null;
+    return null;
+  });
+  orca.panels.handle('sr.check.groups', checkGroupsNow);
+  orca.panels.handle('sr.check.start', async (input): Promise<CheckStatus> => checks.start(isObject(input) ? input.ids : undefined));
+  try {
+    // Needs the command in the manifest (plugin 0.7.0); an older approval leaves it out.
+    orca.commands.register('solomons-ring.checkLast', async () => {
+      const s = suggestionText(await checkGroupsNow());
+      if (s.ready) checkAskedAt = Date.now();
+      return t(s.key, s.vars);
+    });
+  } catch (e) {
+    orca.log(`command solomons-ring.checkLast: ${(e as Error).message}`);
+  }
+  orca.panels.handle('sr.check.status', async (): Promise<CheckStatus> => checks.status());
+  // Only with the id of the job: a request without one stops nothing.
+  orca.panels.handle('sr.check.cancel', async (input): Promise<CheckStatus> => (isObject(input) && typeof input.id === 'string' ? checks.cancel(input.id) : checks.status()));
 
   // ---------------------------------------------------------------------------------------------
   // Commands (titles in the manifest; results in the user's language)
@@ -501,8 +600,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   });
 
   orca.commands.register('solomons-ring.clearCache', async () => {
-    const r = await request('/cache/clear', {});
-    return r.status === 200 ? t('help.done') : `HTTP ${r.status}`;
+    const status = await clearStored();
+    return status === 200 ? t('help.done') : `HTTP ${status}`;
   });
 
   orca.commands.register('solomons-ring.togglePause', async () => {
@@ -537,4 +636,6 @@ export function deactivate(): void {
   // The core keeps running: without its owner it ends after its idle time, and the next worker
   // finds it. The relay copy stays, so Orca's Command setting keeps working.
   clearInterval(timer);
+  // A running translation check stops with its Claude process.
+  disposeChecks?.();
 }

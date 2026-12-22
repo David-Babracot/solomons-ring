@@ -44,7 +44,8 @@ import {
   update,
   type PanelContext,
 } from 'orca';
-import type { PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
+import type { CheckFinding, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
+import { CheckFollower, EMPTY_VIEW, type CheckView } from './check-view.ts';
 import { orcaLabels } from './orca-labels.ts';
 
 type Found = { name: string; baseUrl: string; models: string[] };
@@ -68,6 +69,8 @@ const scan = atom<Found[] | null>(null);
 const apiKeyInput = atom('');
 /** The open tab; null: chosen from the state (Translator while nothing is set up). */
 const tab = atom<string | null>(null);
+/** The translation check (plugin 0.7.0): the recent replies, the chosen one, the job's state. */
+const checkView = atom<CheckView>(EMPTY_VIEW);
 
 const format = (text: string, vars: Record<string, string | number> = {}) =>
   text.replace(/\{(\w+)\}/g, (all, name: string) => (name in vars ? String(vars[name]) : all));
@@ -90,13 +93,15 @@ let generation = 0;
 function showState(s: PanelState): void {
   generation++;
   set(state, s);
+  // Missing for a moment while Orca replaces an older worker.
+  if (s.check) check.sync(s.check);
 }
 
 async function refresh(): Promise<void> {
   const mine = ++generation;
   try {
     const s = await ask<PanelState>('sr.state');
-    if (mine === generation) set(state, s);
+    if (mine === generation) showState(s);
     set(failure, null);
   } catch (e) {
     set(failure, (e as Error).message);
@@ -144,9 +149,31 @@ function Notice({ at }: { at: string }) {
   return n?.key === at ? <Text size="sm" tone={n.tone}>{n.text}</Text> : null;
 }
 
+// ---------------------------------------------------------------------------------------------
+// The translation check (plugin 0.7.0): a separate Claude run in the worker; the panel follows it
+// ---------------------------------------------------------------------------------------------
+
+const check = new CheckFollower({
+  ask: (name, input) => ask(name, input),
+  get: () => read(checkView),
+  set: (v) => set(checkView, v),
+  tabOpen: () => read(tab) === 'check',
+  openTab: () => set(tab, 'check'),
+  refresh: () => void refresh(),
+  sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+  now: () => Date.now(),
+});
+
+async function startCheck(): Promise<void> {
+  const refused = await check.start();
+  if (refused) flash('check', t(refused === 'running' ? 'tcheck.busy' : `tcheck.${refused}`), 'danger');
+}
+
 export function setup(ctx: PanelContext): void {
   let locale = env.locale;
+  check.mount(ctx.signal);
   void loadStrings();
+  // Also finds a check that runs or ended while the panel was closed (`CheckFollower.sync`).
   void refresh();
   const timer = setInterval(() => {
     if (!read(ctx.visible)) return;
@@ -338,6 +365,11 @@ function StatusTab({ s }: { s: PanelState }) {
       <Box border radius="md" padding="md" gap="md">
         <Switch label={t('switch.paused')} checked={s.switches.paused} onChange={(v) => void flip({ paused: v })} />
         <Switch label={t('switch.fold')} checked={s.switches.fold} onChange={(v) => void flip({ fold: v })} />
+        <Row>
+          <Button size="sm" variant="outline" icon="search" onPress={() => check.open()}>
+            {t('tcheck.open')}
+          </Button>
+        </Row>
       </Box>
 
       <Stack gap="sm">
@@ -806,8 +838,11 @@ function ManageTab({ s }: { s: PanelState }) {
             onPress={() =>
               act('clear', async () => {
                 const r = await ask<{ ok: boolean }>('sr.clearCache');
+                // The cleared texts leave the check tab at once, also when the next request fails.
+                check.drop();
                 if (r.ok) flash('clear', t('help.done'));
                 else flash('clear', t('help.failed'), 'danger');
+                await refresh();
               })
             }
           >
@@ -827,6 +862,133 @@ function ManageTab({ s }: { s: PanelState }) {
           <Text size="xs" muted>{t('panel.translatedStrings', { file: st.userFile })}</Text>
         ) : null}
       </Section>
+    </Stack>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Check
+// ---------------------------------------------------------------------------------------------
+
+/** The text of a fixed reason code of a failed check. */
+function reasonText(code: string | undefined): string {
+  const k = `tcheck.reason.${code ?? 'unknown'}`;
+  return t(k) === k ? t('tcheck.reason.unknown', { code: code ?? '?' }) : t(k);
+}
+
+function FindingCard({ f }: { f: CheckFinding }) {
+  return (
+    <Box border radius="md" padding="md" gap="sm">
+      <Badge tone={f.problem === 'meaning' ? 'danger' : 'warning'}>{t(f.problem === 'meaning' ? 'tcheck.problem.meaning' : 'tcheck.problem.unclear')}</Badge>
+      {/* The short form first (UX review: what changed, at a glance), then the explanation. */}
+      {f.shownPhrase && f.betterPhrase ? (
+        <Stack gap="xs">
+          <Text size="sm" weight="medium">{t('tcheck.short', { shown: f.shownPhrase, better: f.betterPhrase })}</Text>
+          {f.englishPhrase ? <Text size="xs" muted>{t('tcheck.shortEnglish', { english: f.englishPhrase })}</Text> : null}
+        </Stack>
+      ) : null}
+      <Stack gap="xs">
+        <Text size="sm">{f.explanation}</Text>
+        {f.explanationTranslated ? null : <Text size="xs" muted>{t('tcheck.explanationEnglish')}</Text>}
+      </Stack>
+      <Stack gap="xs">
+        <Text size="xs" muted>{t('tcheck.proposed')}</Text>
+        <Text size="sm">{f.proposed}</Text>
+        {f.warning ? <Text size="xs" tone="warning">{t('tcheck.warning')}</Text> : null}
+      </Stack>
+      <Collapsible title={t('tcheck.details')}>
+        <Stack gap="sm">
+          <Stack gap="xs">
+            <Text size="xs" muted>{t('tcheck.english')}</Text>
+            <Text size="sm">{f.english}</Text>
+          </Stack>
+          <Stack gap="xs">
+            <Text size="xs" muted>{t('tcheck.shown')}</Text>
+            <Text size="sm">{f.shown}</Text>
+          </Stack>
+        </Stack>
+      </Collapsible>
+    </Box>
+  );
+}
+
+function CheckTab() {
+  const { groups, groupsError, choice, status } = read(checkView);
+  const running = status.state === 'running';
+  const chosen = groups?.find((g) => g.key === choice);
+  const r = status.result;
+  const src = status.source;
+  const timeOf = (at: number) => new Date(at).toLocaleTimeString(env.locale, { hour: '2-digit', minute: '2-digit' });
+  return (
+    <Stack gap="lg">
+      <Section title={t('tcheck.title')} note={t('tcheck.note')}>
+        <Row gap="xs">
+          <Button size="sm" variant="outline" icon="refresh" disabled={running} onPress={() => void check.load()}>
+            {t('tcheck.reload')}
+          </Button>
+        </Row>
+        {groupsError ? <Text size="sm" tone="danger">{groupsError === 'no-core' ? reasonText('no-core') : t('tcheck.groupsFailed', { error: groupsError })}</Text> : null}
+        {groups === null ? (
+          <Text size="sm" muted>{t('tcheck.loading')}</Text>
+        ) : groups.length === 0 ? (
+          groupsError ? null : <Text size="sm" muted>{t('tcheck.none')}</Text>
+        ) : (
+          <RadioGroup
+            label={t('tcheck.choose')}
+            labelHidden
+            value={choice ?? undefined}
+            options={groups.map((g) => ({
+              value: g.key,
+              label: g.first,
+              description: t('tcheck.groupLine', { folder: g.folder || '-', time: timeOf(g.at), pieces: g.shown }),
+            }))}
+            onChange={(v) => check.choose(v)}
+          />
+        )}
+        <Text size="xs" muted>{t('tcheck.sends')}</Text>
+        <Row gap="xs">
+          <Button size="sm" variant="solid" icon="play" disabled={running || !chosen} onPress={() => void startCheck().catch((e: Error) => set(failure, e.message))}>
+            {t('tcheck.start')}
+          </Button>
+          {running ? (
+            <Button size="sm" variant="outline" onPress={() => void check.cancel().catch((e: Error) => set(failure, e.message))}>
+              {t('tcheck.cancel')}
+            </Button>
+          ) : null}
+        </Row>
+      </Section>
+
+      <Notice at="check" />
+      {running ? <Spinner label={t('tcheck.running')} /> : null}
+      {/* The reply of this job: the choice above may already be another one. */}
+      {src && status.state !== 'cancelled' ? (
+        <Stack gap="xs">
+          <Text size="xs" muted>{t('tcheck.source', { folder: src.folder || '-', time: timeOf(src.at) })}</Text>
+          <Text size="sm">{src.first}</Text>
+        </Stack>
+      ) : null}
+      {status.state === 'failed' ? (
+        <Callout tone="danger" icon="error" title={t('tcheck.failed')}>
+          <Text size="sm">{reasonText(status.reason)}</Text>
+        </Callout>
+      ) : null}
+      {status.state === 'cancelled' ? <Text size="sm" muted>{t('tcheck.cancelled')}</Text> : null}
+      {status.state === 'done' && r ? (
+        <Stack gap="md">
+          {/* No green "safe" mark: a check compares wording only (UX review). */}
+          <Callout tone={r.findings.length ? 'warning' : 'neutral'} icon={r.findings.length ? 'warning' : 'info'}>
+            <Stack gap="xs">
+              <Text size="sm">{r.findings.length ? t('tcheck.found', { count: r.findings.length, checked: r.checked }) : t('tcheck.clean', { checked: r.checked })}</Text>
+              <Text size="xs" muted>{t('tcheck.scope')}</Text>
+            </Stack>
+          </Callout>
+          {r.omitted || r.notShown ? <Text size="xs" muted>{t('tcheck.partial', { omitted: r.omitted, notShown: r.notShown })}</Text> : null}
+          {r.dropped ? <Text size="xs" tone="warning">{t('tcheck.dropped', { count: r.dropped })}</Text> : null}
+          {r.findings.map((f) => (
+            <FindingCard key={f.piece} f={f} />
+          ))}
+        </Stack>
+      ) : null}
     </Stack>
   );
 }
@@ -852,9 +1014,20 @@ export default function Panel() {
     <Stack gap="lg">
       <Header s={s} />
       {err ? <Callout tone="danger">{t('panel.noWorker', { error: err })}</Callout> : null}
-      <Tabs label="Solomon's Ring" value={current} onChange={(v) => set(tab, v)}>
+      <Tabs
+        label="Solomon's Ring"
+        value={current}
+        onChange={(v) => {
+          set(tab, v);
+          // The list loads each time the tab opens (UX review: one step less); the choice stays.
+          if (v === 'check') void check.load();
+        }}
+      >
         <Tab value="status" label={t('tab.status')}>
           <StatusTab s={s} />
+        </Tab>
+        <Tab value="check" label={t('tab.check')}>
+          <CheckTab />
         </Tab>
         <Tab value="translator" label={t('tab.translator')}>
           <TranslatorTab s={s} />
