@@ -6,8 +6,14 @@
 //                    and the relay's reports
 //   POST /translate  {text, cwd?, session?, deadline_ms?, kind?, background?}  ->  {text, status,
 //                    ...counts, language, mark, fold_label}
-//   POST /translate/items  {items: string[], session?, cwd?, deadline_ms?}  ->  {items: [{text,
-//                    translated}], status, language}: short separate strings (question cards)
+//   POST /translate/items  {items: string[], session?, cwd?, deadline_ms?, store?}  ->  {items:
+//                    [{text, translated}], status, language}: short separate strings (question
+//                    cards); `store: false` (core 0.18.0) reads and writes no cache and no
+//                    statistics, and is refused with a translator outside this PC
+//   POST /events     {counts: {kind: n}}: counts that the plugin reports about translation checks
+//                    (core 0.18.1); `/health` with the token shows all counts as `events`
+//   GET  /recent     the recent chat translations, without their texts (core 0.18.0)
+//   GET  /recent/<id>  one of them with its pieces, for the translation check of the panel
 //   POST /mcp        MCP over HTTP (JSON-RPC, plain JSON answers): the document tool
 //                    `translate_document` for agents in Orca (the plugin manifest declares it)
 //   POST /prefetch   {text, cwd?, session?}: queue the finished part of a reply, return at once
@@ -31,6 +37,10 @@
 // requests without a token are still served (for relay processes that started before the token
 // existed); a wrong token is always refused.
 //
+// `/recent` returns reply text, and only the plugin sends `/events`, so both need the token always,
+// also with `auth: "transition"`. A `/translate` request without a token is served there, but it is
+// not kept in the recent records.
+//
 // `/mcp` is the exception to the token (step 3): Orca passes a manifest `url` server to the agents
 // without headers, and the token changes at each start. The Host and Origin checks still apply,
 // and the endpoint only makes or refreshes `name.<code>.md` beside an existing `.md` file named by
@@ -48,6 +58,7 @@ import { TOKEN_FILE, type Config } from './config.ts';
 import { translateItems, MAX_ITEMS } from './items.ts';
 import { profileFor } from './languages/index.ts';
 import { handleRpc, type ToolContext } from './mcp-protocol.ts';
+import { RecentStore } from './recent.ts';
 import { RelayStateStore } from './relay-state.ts';
 import { ShadowRunner, type ShadowDeps } from './shadow.ts';
 import { Engine } from './translate.ts';
@@ -57,6 +68,15 @@ export { VERSION };
 
 /** Request bodies larger than this are refused (a chat reply is far smaller). */
 const MAX_BODY = 4 * 1024 * 1024;
+/** Sessions of the panel itself: their item translations are not question cards. */
+const INTERNAL_SESSIONS = new Set(['setup-panel', 'translation-check']);
+/**
+ * Counts that the plugin may report (`POST /events`): finished, clean and failed checks, and where
+ * the findings sit (a piece that ends with a question, the last checked piece, elsewhere).
+ */
+const PLUGIN_EVENTS = new Set(['check_done', 'check_clean', 'check_failed', 'finding_question', 'finding_last', 'finding_other']);
+/** Requests that need the token also with `auth: "transition"`: no old relay sends them. */
+const tokenAlways = (path: string) => path === '/recent' || path.startsWith('/recent/') || path === '/events';
 /** JSON-RPC messages in one `/mcp` request (clients send one; a batch runs in order). */
 const MAX_MCP_BATCH = 10;
 
@@ -145,6 +165,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   const notReady = readiness(cfg, backend, cfg.backend.type === 'openai-compatible' && Boolean(env[cfg.backend.apiKeyEnv]));
   if (notReady) log(`translator not ready: ${notReadyText(notReady)}`);
   const engine = new Engine(cfg, store, backend, log);
+  const recent = new RecentStore();
+  engine.recent = recent;
   const lang = profileFor(cfg.language);
   const relay = new RelayStateStore(cfg.dataDir);
   const shadow = opts.shadowFile
@@ -237,6 +259,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         settings: { file: cfg.settingsFile, problems: cfg.settingsProblems, configured: cfg.configured },
         queue: engine.queueLength,
         tokens: store.usageSummary(),
+        recent_records: recent.size,
+        events: store.eventSummary(),
         ...(shadow ? { shadow: shadow.status() } : {}),
         relay: relay.state,
       });
@@ -248,7 +272,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       return handleMcp(req, res);
     }
     if (auth === undefined) {
-      if (cfg.auth !== 'transition') throw new HttpError(401, 'a token is required');
+      if (cfg.auth !== 'transition' || tokenAlways(url.pathname)) throw new HttpError(401, 'a token is required');
       if (tokenless++ === 0) log('a request without a token was served (auth: transition)');
     } else if (!sameToken(auth, `Bearer ${token}`)) {
       throw new HttpError(401, 'the token is wrong');
@@ -263,6 +287,9 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         deadlineMs: Number.isFinite(body.deadline_ms) ? Math.max(0, Math.min(600_000, body.deadline_ms)) : undefined,
         kind: body.kind === 'document' ? 'document' : 'chat',
         background: body.background === true,
+        // Chat replies of the relay: a session id, not a document (Argus sends `kind: document`),
+        // and the token (a client without one must not put text into the list of the check).
+        record: auth !== undefined && body.kind !== 'document' && typeof body.session === 'string' && body.session !== '',
       });
       log(`translate status=${r.status} blocks=${r.blocks} new=${r.translated} cached=${r.cached} failed=${r.failed} late=${r.late} skipped=${r.skipped} chars=${body.text.length} ms=${r.ms}`);
       puts += r.translated;
@@ -277,12 +304,17 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       const items = body.items;
       if (!Array.isArray(items) || !items.every((s) => typeof s === 'string')) return send(res, 400, { error: 'items must be a list of strings' });
       if (items.length > MAX_ITEMS) return send(res, 400, { error: `at most ${MAX_ITEMS} items` });
+      // Text that must not be stored must not leave this PC either.
+      if (body.store === false && backend.remote) return send(res, 400, { error: 'store-false-remote' });
       const r = await translateItems(engine, lang, items, {
         session: typeof body.session === 'string' ? body.session : undefined,
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         deadlineMs: Number.isFinite(body.deadline_ms) ? Math.max(0, Math.min(600_000, body.deadline_ms)) : undefined,
+        store: body.store !== false,
       });
       log(`items status=${r.status} items=${items.length} translated=${r.items.filter((i) => i.translated).length} ms=${r.ms}`);
+      // A question card of a chat (the relay sends the chat's session); not the panel's own texts.
+      if (body.store !== false && typeof body.session === 'string' && body.session !== '' && !INTERNAL_SESSIONS.has(body.session)) store.countEvent('card');
       return send(res, 200, { ...r, language: cfg.language });
     }
     if (req.method === 'POST' && url.pathname === '/prefetch') {
@@ -309,9 +341,27 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       const since = Number(url.searchParams.get('since') ?? 0);
       return send(res, 200, store.summary(Number.isFinite(since) ? since : 0));
     }
+    if (req.method === 'POST' && url.pathname === '/events') {
+      // Counts that the plugin reports about translation checks (core 0.18.1); numbers only.
+      const body = await readJson(req);
+      // Fixed codes only: the answer never repeats what the request said.
+      const counts = body?.counts;
+      if (typeof counts !== 'object' || counts === null || Array.isArray(counts)) return send(res, 400, { error: 'counts-required' });
+      if (!Object.entries(counts).every(([kind, n]) => PLUGIN_EVENTS.has(kind) && Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 1000)) return send(res, 400, { error: 'bad-count' });
+      store.countEvents(counts);
+      return send(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && url.pathname === '/recent') {
+      return send(res, 200, { records: recent.list() });
+    }
+    if (req.method === 'GET' && url.pathname.startsWith('/recent/')) {
+      const r = recent.get(url.pathname.slice('/recent/'.length));
+      return r ? send(res, 200, r) : send(res, 404, { error: 'not found' });
+    }
     if (req.method === 'POST' && url.pathname === '/cache/clear') {
       const r = store.clear();
-      log(`cache cleared: ${r.translations} translations, ${r.failures} failed checks`);
+      const records = recent.clear();
+      log(`cache cleared: ${r.translations} translations, ${r.failures} failed checks, ${records} recent records`);
       return send(res, 200, { ok: true, ...r });
     }
     if (req.method === 'POST' && url.pathname === '/owner') {

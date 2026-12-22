@@ -26,7 +26,7 @@ export async function translateItems(
   engine: Engine,
   lang: Pick<LanguageProfile, 'untranslatedMark'>,
   items: string[],
-  opts: { session?: string; cwd?: string; deadlineMs?: number } = {},
+  opts: { session?: string; cwd?: string; deadlineMs?: number; store?: boolean } = {},
 ): Promise<ItemsResult> {
   const t0 = Date.now();
   // One line per item: line breaks and runs of spaces become one space.
@@ -40,6 +40,7 @@ export async function translateItems(
     cwd: opts.cwd,
     deadlineMs: opts.deadlineMs ?? 20_000,
     kind: 'chat',
+    ...(opts.store === false ? { store: false } : {}),
   });
   if (r.status === 'unavailable' || r.status === 'skipped') return { ...unchanged(r.status), ms: r.ms };
   const lines = r.text.split('\n').filter((l) => l.trim() !== '');

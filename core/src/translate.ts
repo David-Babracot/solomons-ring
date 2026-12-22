@@ -13,7 +13,8 @@ import { check, protect, unprotect } from './checks.ts';
 import type { Config } from './config.ts';
 import { glossaryFor, select, type Entry } from './glossary.ts';
 import { profileFor, type LanguageProfile } from './languages/index.ts';
-import { parse, render, slotsWithBefore, splitLong, tail, type Form, type Slot } from './markdown.ts';
+import { parse, render, roleOf, slotsWithBefore, splitLong, tail, type Form, type Line, type Slot } from './markdown.ts';
+import { folderLabel, type PieceStatus, type RecentPiece, type RecentRecord, type RecentStore } from './recent.ts';
 import { VERSION } from './version.ts';
 
 export interface TranslateRequest {
@@ -26,6 +27,13 @@ export interface TranslateRequest {
   kind?: 'chat' | 'document';
   /** Background work (documents): chat replies and their prefetch go first. */
   background?: boolean;
+  /** Keep the pieces in the recent records for the translation check (core 0.18.0; chat replies of the relay only). */
+  record?: boolean;
+  /**
+   * False: neither read nor write the cache, the failure table or the request statistics (core
+   * 0.18.0: the explanations of a translation check, which may quote private text).
+   */
+  store?: boolean;
 }
 
 export type Status = 'ok' | 'partial' | 'skipped' | 'unavailable';
@@ -163,6 +171,8 @@ export class Engine {
   maxPrefetchQueued = 300;
   /** Called after a new translation was stored (the parallel test of a second model). */
   onStored: ((key: string, context: string) => void) | undefined;
+  /** The recent chat translations for the translation check (core 0.18.0). */
+  recent: RecentStore | undefined;
   focus: string | undefined;
   private cfg: Config;
   private lang: LanguageProfile;
@@ -206,6 +216,11 @@ export class Engine {
     const results = new Map<Slot, Promise<string | undefined>>();
     const counts = { translated: 0, cached: 0, failed: 0, late: 0, skipped: 0 };
     const own: Job[] = [];
+    const persist = req.store !== false;
+    // A clear of the recent records while this request runs keeps it out of them (core 0.18.2).
+    const generation = this.recent?.generation;
+    // The outcome of each piece, for the recent records (core 0.18.0).
+    const tracked = new Map<Slot, TrackedPiece[]>();
     let order = 0;
     for (const { slot: s, before } of placed) {
       if (this.lang.isMostlyTarget(s.src)) {
@@ -213,15 +228,23 @@ export class Engine {
         results.set(s, Promise.resolve(s.src));
         continue;
       }
+      const list: TrackedPiece[] = [];
+      tracked.set(s, list);
       const pieces = this.piecesOf(s, before, context, glossary.entries).map((piece) => {
+        const entry: TrackedPiece = { piece };
+        list.push(entry);
         const p = piece.src;
         const key = this.key(piece);
         const meta = metaOf(s.form, req.kind ?? 'chat', piece.entries, piece.before);
-        const hit = this.store.get(key, p, meta);
-        if (hit) return Promise.resolve<PieceResult>({ out: hit.out, cached: true, failed: false });
-        const job = this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal), false, req.background === true);
+        const hit = persist ? this.store.get(key, p, meta) : undefined;
+        if (hit) {
+          entry.r = { out: hit.out, cached: true, failed: false };
+          return Promise.resolve<PieceResult>(entry.r);
+        }
+        // A piece that must not be stored never shares a job with one that is stored.
+        const job = this.enqueue(persist ? key : `${key}|nostore`, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal, persist), false, req.background === true);
         own.push(job);
-        return job.promise;
+        return job.promise.then((r) => (entry.r = r));
       });
       results.set(
         s,
@@ -269,7 +292,18 @@ export class Engine {
     else if (missing < real) status = 'partial';
     else status = 'unavailable';
     const result: TranslateResult = { text: status === 'unavailable' || status === 'skipped' ? req.text : text, status, blocks: all.length, ...counts, ms: Date.now() - t0 };
-    this.store.request({
+    if (req.record && this.recent) {
+      try {
+        const rec = recordOf(lines, placed, tracked, done, status, session, req.cwd, (t) => this.lang.isMostlyTarget(t));
+        this.recent.add(rec, generation);
+        // Counts only (core 0.18.1): how many text blocks, and how many end with a question.
+        this.store.countEvent('block');
+        if (endsWithQuestion(rec.pieces.map((p) => p.src))) this.store.countEvent('block_question');
+      } catch (e) {
+        this.log(`recent record not kept: ${(e as Error).message}`);
+      }
+    }
+    if (persist) this.store.request({
       session,
       chars: req.text.length,
       blocks: all.length,
@@ -410,7 +444,7 @@ export class Engine {
     }
   }
 
-  private async translatePiece(p: Piece, key: string, meta: TranslationMeta, signal: AbortSignal): Promise<PieceResult> {
+  private async translatePiece(p: Piece, key: string, meta: TranslationMeta, signal: AbortSignal, persist = true): Promise<PieceResult> {
     const r = await translateChecked(this.backend, p, this.lang, this.cfg.language, signal, (c) => {
       try {
         this.store.usage(this.backend.cacheId, c.inTokens, c.outTokens);
@@ -420,6 +454,7 @@ export class Engine {
       }
     });
     if (r.hard.length === 0) {
+      if (!persist) return { out: r.out, cached: false, failed: false };
       this.store.put(key, r.out, r.soft, p.src, { ...meta, core: VERSION });
       try {
         this.onStored?.(key, p.context);
@@ -430,8 +465,62 @@ export class Engine {
     }
     // The failure table (local SQLite) keeps the details; the log keeps only the kinds of failure,
     // because a code span or a span of the target language is text of the reply.
-    this.store.failure(p.src, r.out, r.hard);
+    if (persist) this.store.failure(p.src, r.out, r.hard);
     this.log(`check failed: ${[...new Set(r.hard.map((h) => h.split(':')[0]))].join('; ')}`);
     return { cached: false, failed: true };
   }
+}
+
+/** The last piece with letters ends with a question mark (after closing marks such as ** or a quote). */
+export function endsWithQuestion(pieces: string[]): boolean {
+  const last = [...pieces].reverse().find((p) => /[A-Za-z]/.test(p));
+  return last !== undefined && /\?[\s*_"'”’)\]]*$/.test(last);
+}
+
+/** A piece of a request and, once it is settled, its outcome. */
+interface TrackedPiece {
+  piece: Piece;
+  r?: PieceResult;
+}
+
+/**
+ * The record of a chat translation as the relay got it (core 0.18.0, DESIGN-translation-check.md
+ * section 5.1), made after the render from the final slots: a slot that stayed English counts all
+ * its pieces as not shown, and a request that returned the English text counts every piece so.
+ */
+export function recordOf(
+  lines: Line[],
+  placed: Array<{ slot: Slot; before: string }>,
+  tracked: Map<Slot, TrackedPiece[]>,
+  done: Map<Slot, string | undefined>,
+  status: Status,
+  session: string,
+  cwd: string | undefined,
+  isTarget: (text: string) => boolean,
+): Omit<RecentRecord, 'id' | 'at'> {
+  const beforeOf = new Map(placed.map((p) => [p.slot, p.before]));
+  const english = status === 'unavailable' || status === 'skipped';
+  const pieces: RecentPiece[] = [];
+  const add = (p: Omit<RecentPiece, 'id'>) => pieces.push({ id: `p${pieces.length + 1}`, ...p });
+  for (const line of lines) {
+    const role = roleOf(line);
+    for (const part of line) {
+      if (typeof part === 'string') continue;
+      if (isTarget(part.src)) {
+        add({ src: part.src, before: beforeOf.get(part) ?? '', form: part.form, role, out: part.src, status: 'skipped' });
+        continue;
+      }
+      const shown = !english && done.has(part) && done.get(part) !== undefined;
+      for (const t of tracked.get(part) ?? []) {
+        const r = t.r;
+        let st: PieceStatus;
+        if (shown) st = r?.cached ? 'cached' : 'translated';
+        else if (r?.out !== undefined) st = 'not-shown';
+        else if (r?.failed) st = 'failed';
+        else st = 'late';
+        add({ src: t.piece.src, before: t.piece.before, form: part.form, role, out: shown && r?.out !== undefined ? r.out : t.piece.src, status: st });
+      }
+    }
+  }
+  return { session, folder: folderLabel(cwd), status, pieces };
 }

@@ -81,6 +81,8 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage (
         day TEXT NOT NULL, backend TEXT NOT NULL, calls INTEGER NOT NULL, in_tokens INTEGER NOT NULL,
         out_tokens INTEGER NOT NULL, uncounted INTEGER NOT NULL, PRIMARY KEY (day, backend));
+      CREATE TABLE IF NOT EXISTS event (
+        day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, kind));
       CREATE TABLE IF NOT EXISTS shadow (
         key TEXT PRIMARY KEY, at INTEGER NOT NULL, context TEXT, done INTEGER, out TEXT,
         hard TEXT, soft TEXT, ms INTEGER);
@@ -198,6 +200,40 @@ export class Store {
     return { today: { ...since(1) }, last_30_days: { ...since(30) } };
   }
 
+  /**
+   * Counts an event per local day (core 0.18.1): text blocks of chat replies, those that end with a
+   * question, question cards, translation checks and where their findings sit. Numbers only, so
+   * that the user can paste them with the diagnostics (PROPOSAL-check-ux.md, measure first).
+   */
+  countEvent(kind: string, n = 1, at = new Date()): void {
+    if (n <= 0) return;
+    this.db.prepare('INSERT INTO event VALUES (?, ?, ?) ON CONFLICT (day, kind) DO UPDATE SET n = n + excluded.n').run(localDay(at), kind, n);
+  }
+
+  /** Several counts that belong together (one report of the plugin): all of them or none. */
+  countEvents(counts: Record<string, number>, at = new Date()): void {
+    this.db.exec('BEGIN');
+    try {
+      for (const [kind, n] of Object.entries(counts)) this.countEvent(kind, n, at);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  /** The events of today and of the last 30 days, by kind. */
+  eventSummary(now = new Date()): { today: Record<string, number>; last_30_days: Record<string, number>; days: number } {
+    const since = (days: number) => {
+      const from = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1));
+      const rows = this.db.prepare('SELECT kind, SUM(n) AS n FROM event WHERE day >= ? GROUP BY kind ORDER BY kind').all(from) as Array<{ kind: string; n: number }>;
+      return Object.fromEntries(rows.map((r) => [r.kind, Number(r.n)]));
+    };
+    const from30 = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29));
+    const days = (this.db.prepare('SELECT COUNT(DISTINCT day) AS d FROM event WHERE day >= ?').get(from30) as { d: number }).d;
+    return { today: since(1), last_30_days: since(30), days: Number(days) };
+  }
+
   /** Totals since a time, for the gate of phase 1. No text. */
   summary(sinceMs: number): Record<string, unknown> {
     const totals = this.db
@@ -218,7 +254,8 @@ export class Store {
 
   /**
    * Keeps the stores small (step 2): at most `maxEntries` translations (the ones used longest ago
-   * leave first), the newest 2000 failed checks, and request statistics of the last 365 days.
+   * leave first), the newest 2000 failed checks, and the statistics of the last 365 days
+   * (requests, tokens, events).
    */
   trim(maxEntries: number): { translations: number; failures: number; requests: number } {
     const n = (this.db.prepare('SELECT COUNT(*) AS n FROM translation').get() as { n: number }).n;
@@ -229,7 +266,9 @@ export class Store {
     this.db.prepare('DELETE FROM shadow WHERE key NOT IN (SELECT key FROM translation)').run();
     const failures = Number(this.db.prepare('DELETE FROM failure WHERE rowid NOT IN (SELECT rowid FROM failure ORDER BY at DESC LIMIT 2000)').run().changes);
     const requests = Number(this.db.prepare('DELETE FROM request WHERE at < ?').run(Date.now() - 365 * 24 * 60 * 60_000).changes);
-    this.db.prepare('DELETE FROM usage WHERE day < ?').run(localDay(new Date(Date.now() - 365 * 24 * 60 * 60_000)));
+    const oldest = localDay(new Date(Date.now() - 365 * 24 * 60 * 60_000));
+    this.db.prepare('DELETE FROM usage WHERE day < ?').run(oldest);
+    this.db.prepare('DELETE FROM event WHERE day < ?').run(oldest);
     return { translations, failures, requests };
   }
 

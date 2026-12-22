@@ -189,6 +189,16 @@ export function parse(text: string, punct: LabelPunct): Line[] {
   return out;
 }
 
+/** The kind of block that a parsed line is (core 0.18.0: the role of a recorded piece). */
+export function roleOf(line: Line): 'prose' | 'heading' | 'list' | 'quote' | 'table' {
+  const head = typeof line[0] === 'string' ? line[0] : '';
+  if (/^\s*\|$/.test(head)) return 'table';
+  if (HEADING.test(head + 'x')) return 'heading';
+  if (QUOTE.test(head) && head.trim().startsWith('>')) return 'quote';
+  if (LIST.test(head + 'x')) return 'list';
+  return 'prose';
+}
+
 export function slots(lines: Line[]): Slot[] {
   return lines.flatMap((l) => l.filter((p): p is Slot => typeof p !== 'string'));
 }
