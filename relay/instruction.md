@@ -12,4 +12,5 @@ Reason: the user reads {user_language}, and the user finds {user_language} that 
 - The translator sees each heading, label, list item and table cell alone. Make each one clear without the text around it: "Next steps", not "Next"; "1 day", not "One day"; "What the check shows", not "What it decides".
 - Put file names, file extensions, commands and identifiers in backticks, and also a product or company name that contains ordinary words, for example `Eraser`.
 - When you refer to a term, a name, a heading or a sentence from a document, a screen or a message of the user in {user_language}, keep it in the original {user_language} inside your English sentence. Do not turn it into English.
+- Keep each progress message between tool calls short: one or two sentences, under 150 characters in total. The chat hides longer ones from the user. Put details and results in the final reply, which has no such limit.
 - This rule covers chat replies only. Files, commit messages and code comments follow the language rules of the project. When you edit an existing file, keep the language of that file.
