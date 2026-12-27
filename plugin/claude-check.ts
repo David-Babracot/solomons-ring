@@ -9,6 +9,7 @@ import { existsSync, mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { extname, isAbsolute, join } from 'node:path';
+import { withoutRuntimeSwitches } from './node-program.ts';
 import { withWindowsDefaults } from './windows-env.ts';
 
 /** How to start Claude Code: the program and the arguments before Claude's own (an npm script). */
@@ -60,7 +61,7 @@ export function findClaudeLaunch(relayExe: string, signal?: AbortSignal): Promis
 /** The environment of the check run: the worker's, with the standard Windows folders, without our own variables. */
 export function checkEnv(env: Record<string, string | undefined>): Record<string, string> {
   const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(withWindowsDefaults(env))) {
+  for (const [k, v] of Object.entries(withWindowsDefaults(withoutRuntimeSwitches(env)))) {
     if (v === undefined || /^SOLOMONS_RING_/i.test(k)) continue;
     out[k] = v;
   }

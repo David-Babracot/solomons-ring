@@ -28,6 +28,7 @@ import { check as checkTranslation } from '../core/src/checks.ts';
 import { profileFor } from '../core/src/languages/index.ts';
 import { CheckJobs, groupRecords, suggestionText, type RecentRecord, type RecentSummary } from './check-job.ts';
 import { findClaudeLaunch, runCheck } from './claude-check.ts';
+import { nodeProgram, withoutRuntimeSwitches } from './node-program.ts';
 import { asCommand, replacementFor, withoutRelay } from './terminal-launch.ts';
 import { withWindowsDefaults } from './windows-env.ts';
 
@@ -152,14 +153,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     spawnCore() {
       const env: Record<string, string | undefined> = {
         // Orca gives workers a reduced environment; the GPU tools need the standard folders.
-        ...withWindowsDefaults(process.env),
+        ...withWindowsDefaults(withoutRuntimeSwitches(process.env)),
         // Orca's own executable runs the core as Node (verified in step 0): users need no Node.
         ELECTRON_RUN_AS_NODE: '1',
         SOLOMONS_RING_OWNER_PID: String(process.pid),
       };
       const key = keyForCore();
       if (key && cfg.backend.type === 'openai-compatible') env[cfg.backend.apiKeyEnv] = key;
-      const child = spawn(process.execPath, ['--disable-warning=ExperimentalWarning', SERVER], {
+      const program = nodeProgram({ execPath: process.execPath, bun: process.versions.bun, path: process.env.PATH });
+      if (!program) throw new Error('no program that can run the core: neither Orca.exe nor node.exe was found');
+      const child = spawn(program, ['--disable-warning=ExperimentalWarning', SERVER], {
         cwd: cfg.dataDir,
         env,
         detached: true,
@@ -625,11 +628,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   });
 
-  await show();
-  await check();
-  timer = setInterval(() => {
+  // Not awaited: Orca ends a worker that is not ready within 10 s, and a core that does not come up
+  // takes 20 s to be given up. The panel and the status bar then show the reason.
+  const checkNow = () => {
     check().catch((e) => orca.log(`check: ${(e as Error).message}`));
-  }, CHECK_MS);
+  };
+  await show();
+  checkNow();
+  timer = setInterval(checkNow, CHECK_MS);
 }
 
 export function deactivate(): void {

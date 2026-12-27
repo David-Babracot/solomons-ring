@@ -124,7 +124,11 @@ export class CoreManager {
   private async start(): Promise<CoreState> {
     const d = this.deps;
     this.set({ kind: 'starting' });
-    d.spawnCore();
+    try {
+      d.spawnCore();
+    } catch (e) {
+      return this.set({ kind: 'failed', reason: (e as Error).message });
+    }
     for (let i = 0; i < 80; i++) {
       await d.sleep(250);
       const h = await d.health();
