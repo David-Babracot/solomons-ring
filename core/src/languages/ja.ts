@@ -28,12 +28,33 @@ function isEnglishFrame(text: string): boolean {
   return !/[ぁ-ゖ]/.test(frame) && ENGLISH_GLUE.test(frame) && (frame.match(LOWER_WORD)?.length ?? 0) >= 3;
 }
 
+/** Small English words, in lower case only: the `A` of 「A案」 and `OR` of 「OR 検索」 show no English phrase. */
+const SMALL_WORD = '(?<![\\w./@-])(?:the|an?|in|on|at|of|to|with|for|and|or|not|under|from|by|per|than|between)(?![\\w/@-])';
+const SMALL_WORD_ANYWHERE = new RegExp(SMALL_WORD);
+/** An English beginning up to the first Japanese character: 'Sales of さくら支店', 'Sales of 「北店」'. */
+const ENGLISH_START = new RegExp(`^[^぀-ヿ㐀-䶿一-鿿「『]*${SMALL_WORD}\\s*[(（「『]?[぀-ヿ㐀-䶿一-鿿]`);
+/** English words, then a colon or a bracket: 'Unit: 万円', 'Cost (万円)'. Not `GitHub:` or `macOS（…）`. */
+const ENGLISH_LABEL = /^[A-Za-z][a-z]+(?: [a-z]+)*\s*[:：(（]/;
+
+/**
+ * A short English heading, label or table cell with Japanese names or units in it: 'Sales of 北店
+ * (万円)'. Counting letters took it as Japanese, and it stayed English without a mark (2026-12-30).
+ * With hiragana (さくら支店) only an English beginning with a small word before the name counts,
+ * because a Japanese sentence may hold an English phrase.
+ */
+function isEnglishLabel(text: string): boolean {
+  const t = text.trim();
+  if (ENGLISH_START.test(t)) return true;
+  const frame = t.replace(/「[^「」]*」|『[^『』]*』/g, ' ');
+  return !/[ぁ-ゖ]/.test(frame) && (SMALL_WORD_ANYWHERE.test(frame) || ENGLISH_LABEL.test(t));
+}
+
 /** Text that is mainly Japanese already. Code spans do not count. */
 export function isMostlyJapanese(text: string): boolean {
   const t = text.replace(/`[^`]*`/g, '');
   // Before core 0.15.0 such a sentence was skipped when its quotes were long, and it stayed
   // English without a mark.
-  if (isEnglishFrame(t)) return false;
+  if (isEnglishFrame(t) || isEnglishLabel(t)) return false;
   const ja = t.match(JA_CHAR)?.length ?? 0;
   const latin = t.match(ASCII_WORD_CHAR)?.length ?? 0;
   // A kanji or kana carries about as much as two or three Latin letters.

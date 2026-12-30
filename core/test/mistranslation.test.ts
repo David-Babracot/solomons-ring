@@ -193,3 +193,36 @@ test('a word inside a code span selects no dictionary entry (0.16.1)', () => {
   assert.deepEqual(en('The status `x` bar'), []);
   assert.deepEqual(en('An open ` before the session'), ['session']);
 });
+
+test('a short English heading or label with Japanese names or units is translated (core 0.19.1)', () => {
+  for (const text of [
+    'Sales of 北店 (万円)',
+    'Costs of 東京中央支店 (千円)',
+    'Sales of さくら支店 (万円)',
+    'Unit: 万円',
+    'Cost (万円)',
+    'Change in 売上',
+    '北店 and 南店',
+    'Sales of 「北店」',
+  ]) assert.ok(!ja.isMostlyTarget(text), text);
+});
+
+test('short Japanese text with Latin names is still skipped', () => {
+  for (const text of [
+    '設定画面',
+    '北店',
+    'A案',
+    'A案 / B案',
+    'OR 検索',
+    'Orca 設定画面',
+    'Claude の設定',
+    'GitHub: 連携済み',
+    'macOS（推奨設定）',
+    'API キー',
+    'Internet of Things の説明を読んで設定を変える',
+    '見出しの「Sales of 北店」が英語のまま残る',
+    'coreでは「Sales of 北店 (万円)」のようなテキストが英語のまま残ります。',
+    'これは日本語の文です。`Sales of 北店` を使います。',
+    'Orca と Claude を使います。',
+  ]) assert.ok(ja.isMostlyTarget(text), text);
+});
