@@ -4,10 +4,12 @@
 // instruction models; the answer is cleaned of reasoning, labels and wrappers.
 
 import { createHash } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
 import type { OpenAICompatibleSettings } from '../config.ts';
 import { languageName as name } from '../languages/index.ts';
 import type { Form } from '../markdown.ts';
 import { isLoopback, type Backend, type PieceRequest, type Translation } from './backend.ts';
+import { isPlamoTranslate, PLAMO_API_VERSION, plamoRequest } from './plamo-api.ts';
 
 /** Part of the cache key: raise it when the prompt or the extraction changes. */
 export const CHAT_PROMPT_VERSION = 1;
@@ -76,7 +78,8 @@ function canonical(v: unknown): string {
  */
 export function chatCacheId(cfg: Pick<OpenAICompatibleSettings, 'baseUrl' | 'model' | 'extraBody'>): string {
   const extra = Object.keys(cfg.extraBody).length ? createHash('sha256').update(canonical(cfg.extraBody)).digest('hex').slice(0, 12) : '-';
-  return `openai-compatible|${cfg.baseUrl.toLowerCase()}|${cfg.model}|${extra}|chat-prompt-${CHAT_PROMPT_VERSION}`;
+  const prompt = isPlamoTranslate(cfg.model) ? `plamo-api-${PLAMO_API_VERSION}` : `chat-prompt-${CHAT_PROMPT_VERSION}`;
+  return `openai-compatible|${cfg.baseUrl.toLowerCase()}|${cfg.model}|${extra}|${prompt}`;
 }
 
 /**
@@ -101,7 +104,7 @@ export function requestBody(cfg: Pick<OpenAICompatibleSettings, 'model' | 'extra
     if (v === null) delete body[k];
     else body[k] = v;
   }
-  return { ...body, model: cfg.model, messages: buildMessages(req), stream: false };
+  return { ...body, model: cfg.model, ...(isPlamoTranslate(cfg.model) ? plamoRequest(req) : { messages: buildMessages(req) }), stream: false };
 }
 
 const STATUS_HINT: Record<number, string> = {
@@ -111,6 +114,19 @@ const STATUS_HINT: Record<number, string> = {
   404: ' (the base URL or the model name is wrong)',
   429: ' (too many requests or no credit left)',
 };
+
+/** After a 429 with `Retry-After`: at most this many more tries, and never a wait longer than this. */
+const MAX_RATE_RETRIES = 6;
+const MAX_RATE_WAIT_MS = 60_000;
+
+/** The wait that a 429 asks for, in milliseconds (seconds or a date), or undefined. */
+export function retryAfterMs(header: string | null, now = Date.now()): number | undefined {
+  const v = header?.trim();
+  if (!v) return undefined;
+  if (/^\d+(?:\.\d+)?$/.test(v)) return Math.ceil(Number(v) * 1000);
+  const at = Date.parse(v);
+  return Number.isNaN(at) ? undefined : Math.max(0, at - now);
+}
 
 /** Request fields that `extraBody` cannot set. */
 export const RESERVED_FIELDS = ['model', 'messages', 'stream'];
@@ -124,6 +140,8 @@ export class OpenAICompatibleBackend implements Backend {
   private log: (msg: string) => void;
   private state: 'unknown' | 'ok' | 'error' = 'unknown';
   private lastError: string | undefined;
+  /** The server's request limit was reached: no request starts before this time. */
+  private notBefore = 0;
   /** Advice for the settings, found from the answers (shown in /health). */
   private hint: string | undefined;
 
@@ -162,6 +180,23 @@ export class OpenAICompatibleBackend implements Backend {
 
   async translate(req: PieceRequest): Promise<Translation> {
     if (!this.cfg.baseUrl || !this.cfg.model) throw this.fail('backend.baseUrl and backend.model must be set in the settings file');
+    for (let retry = 0; ; retry++) {
+      await this.waitForLimit(req.signal);
+      const r = await this.send(req);
+      if (typeof r !== 'number') return r;
+      // The limit counts for the whole account, so all pieces wait together, not each on its own.
+      this.notBefore = Math.max(this.notBefore, Date.now() + r);
+      if (retry >= MAX_RATE_RETRIES) throw this.fail(`${this.cfg.baseUrl} answered 429${STATUS_HINT[429]}`);
+      this.log(`openai-compatible: request limit reached, waiting ${Math.ceil(r / 1000)} s`);
+    }
+  }
+
+  private async waitForLimit(signal?: AbortSignal): Promise<void> {
+    for (let ms = this.notBefore - Date.now(); ms > 0; ms = this.notBefore - Date.now()) await sleep(ms, undefined, { signal });
+  }
+
+  /** One request: the translation, or the milliseconds to wait when the server's limit is reached. */
+  private async send(req: PieceRequest): Promise<Translation | number> {
     const t0 = Date.now();
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
     if (this.apiKey) headers.Authorization = `Bearer ${this.apiKey}`;
@@ -185,6 +220,9 @@ export class OpenAICompatibleBackend implements Backend {
       // The log and /health never hold text from the server: an error message may repeat parts
       // of the key or of the request (review after step 4). A known status gets a short hint.
       await r.body?.cancel().catch(() => {});
+      const wait = r.status === 429 ? retryAfterMs(r.headers.get('retry-after')) : undefined;
+      // A longer wait (a daily limit) is an error that the user should see.
+      if (wait !== undefined && wait <= MAX_RATE_WAIT_MS) return Math.max(wait, 200);
       throw this.fail(`${this.cfg.baseUrl} answered ${r.status}${STATUS_HINT[r.status] ?? ''}`);
     }
     let d: any;
@@ -198,7 +236,8 @@ export class OpenAICompatibleBackend implements Backend {
     this.state = 'ok';
     this.lastError = undefined;
     const raw = typeof choice.message?.content === 'string' ? choice.message.content : '';
-    const text = extractTranslation(raw, req.text);
+    // A translation model adds no label, quotes or reasoning; only new code spans are looked for.
+    const text = isPlamoTranslate(this.cfg.model) ? dropNewCodeSpans(raw.trim(), req.text) : extractTranslation(raw, req.text);
     // Ollama, LM Studio and vLLM give the reasoning of a thinking model in its own field.
     const reasoning = choice.message?.reasoning ?? choice.message?.reasoning_content;
     if (text === '' && typeof reasoning === 'string' && reasoning !== '' && !this.hint) {

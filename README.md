@@ -4,7 +4,7 @@
 
 Read the English replies of Claude Code in your own language, inside [Orca](https://orca.dev), translated by a translator that you choose. Claude keeps working in English, so the translation adds no tokens to your conversation.
 
-An Orca plugin for Windows. License: MIT.
+An Orca plugin for Windows and macOS. License: MIT.
 
 Japanese: [README.ja.md](README.ja.md)
 
@@ -19,10 +19,10 @@ If the translator cannot work, nothing breaks: a chat that starts while the serv
 
 ## Requirements
 
-- Windows 10 or 11, x64.
+- Windows 10 or 11, x64; or macOS on Apple silicon.
 - Orca 1.4.290 or newer.
-- Claude Code: the native installer (`claude.exe`) or an npm install (`claude.cmd`).
-- A translator. On a PC without a strong GPU: a cloud service with an OpenAI-compatible API, or a small local model on the CPU.
+- Claude Code: the native installer or an npm install.
+- A translator. On a PC without a strong GPU: a cloud service with an OpenAI-compatible API (for Japanese: the PLaMo API), or a small local model on the CPU.
 
 Tested so far: an NVIDIA GPU with PLaMo 3 Translate (Japanese) and Ollama with small models. **A PC without an NVIDIA GPU is not tested yet.** Japanese has its own tested rules; other languages use a generic profile.
 
@@ -40,9 +40,9 @@ Orca shows what the plugin may do (it runs its own code on your PC, stores an AP
 
 Open the right sidebar (click the status bar item **Solomon's Ring**) and the tab of Solomon's Ring. The panel follows Orca's language.
 
-1. **Translator settings**: choose your language and the translator. **Find local servers** looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports. For a cloud service, enter its OpenAI-compatible address (with `/v1`) and the model, and store the API key. Save.
+1. **Translator settings**: choose your language and the translator. **Find local servers** looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports. For a cloud service, enter its OpenAI-compatible address (with `/v1`) and the model, and store the API key. **Use the PLaMo API** fills in the address and the translation model of Preferred Networks (see Privacy for its plans). Save.
 2. **Test the translation** under check 2.
-3. **Orca's Command setting**: the panel shows the path of the relay (`%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`) with a copy button and the steps in Orca's own words: Settings › Agents › Claude › Command.
+3. **Orca's Command setting**: the panel shows the path of the relay (`%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`, on macOS `~/.local/share/solomons-ring/bin/solomons-ring-relay`) with a copy button and the steps in Orca's own words: Settings › Agents › Claude › Command.
 4. Start a new chat. Check 4 shows that a chat ran through the relay.
 
 ## Use
@@ -54,8 +54,11 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 
 ## Privacy
 
+On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/solomons-ring`, and `%USERPROFILE%` is `~`.
+
 - **On your PC**: the translation service, its cache of translations with their English text (`%LOCALAPPDATA%\solomons-ring\core.sqlite`) and its logs (events and numbers, never conversation text). **Clear the stored translations** removes the cached text from the disk.
 - **Your translator** receives the text of Claude's replies. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
+- **The PLaMo API** (its pages, read on 2026-12-30): the model `plamo-3.0-translate-trial` is free until January 31, 2027, and its input is not used for training, also on the Free plan. The model `plamo-3.0-translate` is charged by plan, and on the Free plan its input is stored and used for training.
 - **API keys** stay in Orca's encrypted secrets, never in a file.
 - **Project dictionaries** (`.solomons-ring/glossary.txt` in a project) are used only for folders listed in `trustedProjects` in the settings, because their lines go into the translator's prompt.
 - **Your own dictionary** (`%LOCALAPPDATA%\solomons-ring\glossary.<language>.txt`, for example `glossary.ja.txt`) is used in every chat; put the names of your own tools and projects there, one per line (`MyTool = MyTool` keeps a name unchanged). Its lines also go into the translator's prompt.
@@ -69,7 +72,7 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 
 ## Limits
 
-- Windows only so far.
+- Windows and macOS only so far. The published relay is for Windows; on a Mac, build it until a release carries it (`docs/DEVELOPMENT.md`, macOS).
 - In this version, chat translation works in Claude chats (other agents are a goal for later versions); terminals do not use the relay: for a new Claude terminal, the plugin starts Claude directly (Orca's hook `agent.launch.before`), so it gets Orca's MCP servers; a terminal session that Orca resumes still starts through the relay and gets no MCP servers from Orca. To do this, the plugin sees the command line of every agent that Orca starts in a terminal; it changes only Claude's, and only the relay's path in it. The document tool works for every agent.
 - The relay reads Claude Code's output format. When Claude Code changes it, replies stay English and the panel shows a warning; look for an update of the plugin.
 

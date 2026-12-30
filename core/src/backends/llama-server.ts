@@ -407,7 +407,8 @@ export class LlamaServerBackend implements Backend {
     if (this.cfg.url) return;
     if (this.own && this.pid !== undefined) {
       try {
-        await run(systemTool('taskkill'), ['/PID', String(this.pid), '/T', '/F'], { windowsHide: true });
+        if (process.platform === 'win32') await run(systemTool('taskkill'), ['/PID', String(this.pid), '/T', '/F'], { windowsHide: true });
+        else process.kill(this.pid);
       } catch {
         // Already gone.
       }

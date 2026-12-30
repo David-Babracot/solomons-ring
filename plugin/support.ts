@@ -5,18 +5,33 @@
 import { execFile, spawn } from 'node:child_process';
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 
-/** Puts text on the Windows clipboard with `clip.exe` (UTF-16 with a byte order mark keeps any script). */
+/** The clipboard program of the system, how it wants its text, and its environment. */
+function clipboard(text: string, env: Record<string, string | undefined>): { program: string; input: Buffer; env: Record<string, string | undefined> } | null {
+  if (process.platform === 'win32') {
+    const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? 'C:\\Windows';
+    // UTF-16 with a byte order mark keeps any script.
+    return { program: join(root, 'System32', 'clip.exe'), input: Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]), env };
+  }
+  if (process.platform === 'darwin') {
+    // Orca's workers have no locale, and pbcopy then reads its input as Mac Roman.
+    return { program: '/usr/bin/pbcopy', input: Buffer.from(text, 'utf8'), env: { ...env, LC_ALL: 'en_US.UTF-8' } };
+  }
+  return null;
+}
+
+/** Puts text on the clipboard (`clip.exe` on Windows, `pbcopy` on macOS). */
 export function copyToClipboard(text: string, env: Record<string, string | undefined> = process.env): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (process.platform !== 'win32') return reject(new Error('the clipboard is supported on Windows only so far'));
-    const root = env.SystemRoot ?? env.SYSTEMROOT ?? env.windir ?? 'C:\\Windows';
-    const child = spawn(join(root, 'System32', 'clip.exe'), [], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'] });
-    // clip.exe must not hold the panel's buttons, and a broken pipe must not end the worker.
+    const c = clipboard(text, env);
+    if (!c) return reject(new Error('the clipboard is supported on Windows and macOS only'));
+    const name = basename(c.program);
+    const child = spawn(c.program, [], { windowsHide: true, stdio: ['pipe', 'ignore', 'ignore'], env: c.env });
+    // The program must not hold the panel's buttons, and a broken pipe must not end the worker.
     const timer = setTimeout(() => {
       child.kill();
-      reject(new Error('clip.exe did not finish within 5 s'));
+      reject(new Error(`${name} did not finish within 5 s`));
     }, 5000);
     child.on('error', (e) => {
       clearTimeout(timer);
@@ -25,12 +40,12 @@ export function copyToClipboard(text: string, env: Record<string, string | undef
     child.on('exit', (code) => {
       clearTimeout(timer);
       if (code === 0) resolve();
-      else reject(new Error(`clip.exe ended with ${code}`));
+      else reject(new Error(`${name} ended with ${code}`));
     });
     child.stdin.on('error', () => {
       // The exit handler reports the result.
     });
-    child.stdin.end(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]));
+    child.stdin.end(c.input);
   });
 }
 
@@ -201,17 +216,17 @@ export function settingsForReport(text: string): string {
 }
 
 /**
- * The user's home folder becomes `%USERPROFILE%` (step 5c): a report on GitHub is public, and
- * the folder holds the Windows user name. Plain paths, forward slashes and the doubled
+ * The user's home folder becomes `%USERPROFILE%`, on macOS `~` (step 5c): a report on GitHub is public, and
+ * the folder holds the user name. Plain paths, forward slashes and the doubled
  * backslashes of JSON are all replaced; case is ignored, as Windows does.
  */
-export function hideHome(text: string, home: string): string {
+export function hideHome(text: string, home: string, shown = process.platform === 'win32' ? '%USERPROFILE%' : '~'): string {
   const h = home.replace(/[\\/]+$/, '');
   if (h.length < 4) return text;
   const esc = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const forms = [h, h.replace(/\\/g, '/'), h.replace(/\\/g, '\\\\')];
   let out = text;
-  for (const f of forms) out = out.replace(new RegExp(esc(f), 'gi'), '%USERPROFILE%');
+  for (const f of forms) out = out.replace(new RegExp(esc(f), 'gi'), shown);
   return out;
 }
 
@@ -219,7 +234,7 @@ export function hideHome(text: string, home: string): string {
  * Text for a bug report. It holds versions, the settings from an allowlist (`settingsForReport`),
  * the core's health and the last lines of `core.log` and `relay.log`, which hold events and
  * numbers, never conversation text. Paths of this PC stay, but the home folder (with the user
- * name) is shown as `%USERPROFILE%`.
+ * name) is shown as `%USERPROFILE%` or `~`.
  */
 export function diagnosticsText(d: DiagnosticsInput, home: string = homedir()): string {
   return hideHome(diagnosticsRaw(d), home);

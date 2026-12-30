@@ -215,15 +215,15 @@ test('job: cancel stops the run, a late answer does not change the state, and th
 test('claude launch: native exe, npm script with node, and refusals', () => {
   const relay = 'C:\\Users\\x\\AppData\\Local\\solomons-ring\\bin\\solomons-ring-relay.exe';
   const exists = () => true;
-  assert.deepEqual(launchFrom({ found: true, kind: 'exe', program: 'C:\\Users\\x\\.local\\bin\\claude.exe' }, relay, exists), {
+  assert.deepEqual(launchFrom({ found: true, kind: 'exe', program: 'C:\\Users\\x\\.local\\bin\\claude.exe' }, relay, exists, 'win32'), {
     ok: true,
     launch: { program: 'C:\\Users\\x\\.local\\bin\\claude.exe', prefix: [], kind: 'exe' },
   });
-  assert.deepEqual(launchFrom({ found: true, kind: 'shim', program: 'C:\\nodejs\\node.exe', target: 'C:\\npm\\node_modules\\claude\\cli.js' }, relay, exists), {
+  assert.deepEqual(launchFrom({ found: true, kind: 'shim', program: 'C:\\nodejs\\node.exe', target: 'C:\\npm\\node_modules\\claude\\cli.js' }, relay, exists, 'win32'), {
     ok: true,
     launch: { program: 'C:\\nodejs\\node.exe', prefix: ['C:\\npm\\node_modules\\claude\\cli.js'], kind: 'shim' },
   });
-  const refused = (answer: unknown, ex: (p: string) => boolean = exists) => (launchFrom(answer, relay, ex) as { reason: string }).reason;
+  const refused = (answer: unknown, ex: (p: string) => boolean = exists) => (launchFrom(answer, relay, ex, 'win32') as { reason: string }).reason;
   assert.equal(refused({ found: false }), 'claude-not-found');
   assert.equal(refused(null), 'claude-not-found');
   assert.equal(refused({ found: true, program: 'claude.exe' }), 'claude-path-invalid');

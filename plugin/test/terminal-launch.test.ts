@@ -11,18 +11,18 @@ const CLAUDE = 'C:\\Users\\<user>\\.local\\bin\\claude.exe';
 const PATH = ['C:\\Windows\\system32', 'C:\\Users\\<user>\\.local\\bin\\', 'C:\\Program Files\\nodejs'].join(';');
 
 test('replacement: `claude` for the first Claude on PATH, else its full path', () => {
-  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, PATH), 'claude');
-  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE.toUpperCase() }, PATH), 'claude');
-  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, 'C:\\Windows'), CLAUDE);
-  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, undefined), CLAUDE);
-  assert.equal(replacementFor({ found: true, kind: 'shim', program: 'C:\\nodejs\\node.exe' }, PATH), 'claude');
+  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, PATH, 'win32'), 'claude');
+  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE.toUpperCase() }, PATH, 'win32'), 'claude');
+  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, 'C:\\Windows', 'win32'), CLAUDE);
+  assert.equal(replacementFor({ found: true, kind: 'exe', program: CLAUDE }, undefined, 'win32'), CLAUDE);
+  assert.equal(replacementFor({ found: true, kind: 'shim', program: 'C:\\nodejs\\node.exe' }, PATH, 'win32'), 'claude');
 });
 
 test('replacement: none without a found Claude, or for a program not named claude.exe', () => {
-  assert.equal(replacementFor(null, PATH), null);
-  assert.equal(replacementFor({ found: false }, PATH), null);
-  assert.equal(replacementFor({ found: true, kind: 'exe' }, PATH), null);
-  assert.equal(replacementFor({ found: true, kind: 'exe', program: 'C:\\tools\\claude-code.exe' }, PATH), null);
+  assert.equal(replacementFor(null, PATH, 'win32'), null);
+  assert.equal(replacementFor({ found: false }, PATH, 'win32'), null);
+  assert.equal(replacementFor({ found: true, kind: 'exe' }, PATH, 'win32'), null);
+  assert.equal(replacementFor({ found: true, kind: 'exe', program: 'C:\\tools\\claude-code.exe' }, PATH, 'win32'), null);
 });
 
 test('command: the relay alone, with arguments, in quotes, after the call operator', () => {
@@ -91,4 +91,17 @@ test('the Command text of the panel: quotes only for a path that needs them', ()
   assert.equal(asCommand(spaced), `"${spaced}"`);
   // What the user pastes is found again by the launch hook.
   assert.equal(withoutRelay(`& ${asCommand(spaced)} 'x'`, spaced, 'claude'), `& "claude" 'x'`);
+});
+
+test('macOS: the replacement and the forms of a POSIX shell', () => {
+  const claude = '/Users/<user>/.local/bin/claude';
+  const relay = '/Users/<user>/.local/share/solomons-ring/bin/solomons-ring-relay';
+  const mac = (program: string, path?: string) => replacementFor({ found: true, kind: 'exe', program }, path, 'darwin');
+  assert.equal(mac(claude, '/usr/bin:/Users/<user>/.local/bin'), 'claude');
+  assert.equal(mac(claude, '/usr/bin:/bin'), claude);
+  assert.equal(mac('/tools/claude-code', '/tools'), null);
+  assert.equal(asCommand('/Users/user/.local/share/solomons-ring/bin/solomons-ring-relay'), '/Users/user/.local/share/solomons-ring/bin/solomons-ring-relay');
+  assert.equal(withoutRelay(`${relay} '--permission-mode' 'auto'`, relay, 'claude'), "claude '--permission-mode' 'auto'");
+  assert.equal(withoutRelay(`cd '/work' && ${relay} -c`, relay, claude), `cd '/work' && ${claude} -c`);
+  assert.equal(withoutRelay(`'${relay}' 'run ${relay}'`, relay, claude), `'${claude}' 'run ${relay}'`);
 });

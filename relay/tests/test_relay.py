@@ -1,4 +1,4 @@
-"""Tests of solomons-ring-relay.exe against fake_claude.py and a fake core service. No real
+"""Tests of the relay (Windows and macOS) against fake_claude.py and a fake core service. No real
 claude runs, so no tokens are used.
 
 Usage: uv run python -X utf8 relay/tests/test_relay.py
@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -20,7 +21,11 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-BUILT = HERE.parent / "target" / "release" / "solomons-ring-relay.exe"
+WINDOWS = os.name == "nt"
+EXE = ".exe" if WINDOWS else ""
+RELAY = "solomons-ring-relay" + EXE
+CLAUDE = "claude" + EXE
+BUILT = HERE.parent / "target" / "release" / RELAY
 FAKE = HERE / "fake_claude.py"
 CFG = "solomons-ring-relay.cfg"
 VERSION_FLAG = "--solomons-ring-relay-version"
@@ -115,7 +120,7 @@ class FakeCore:
 
 
 def setup(tmp: Path, **settings: str) -> Path:
-    exe = tmp / "solomons-ring-relay.exe"
+    exe = tmp / RELAY
     shutil.copy2(BUILT, exe)
     # The fake claude lives in a folder whose name starts with "n" after a backslash, as
     # "C:\Program Files\nodejs" does: a path must never be read as an escape.
@@ -138,6 +143,12 @@ def run(exe: Path, args: list[str], stdin: bytes) -> tuple[int, list[bytes]]:
 
 
 def alive(pid: int) -> bool:
+    if not WINDOWS:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
     # tasklist writes its "no task" message in the console code page, not in UTF-8.
     out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True, errors="replace").stdout
     return str(pid) in out
@@ -236,24 +247,67 @@ def test_core_not_ready() -> None:
     core.close()
 
 
+def windows_shim(tmp: Path, a: Path, b: Path) -> None:
+    # D (review after step 4): an npm install has only claude.cmd; the relay runs its target.
+    npm = tmp / "npm"
+    target_dir = npm / "node_modules" / "@anthropic-ai" / "claude-code" / "bin"
+    target_dir.mkdir(parents=True)
+    shutil.copy2(b / "claude.exe", target_dir / "claude.exe")
+    for name in ("solomons-ring-relay.cfg", "core.token"):
+        shutil.copy2(b / name, target_dir / name)
+    shutil.copytree(b / "nfake", target_dir / "nfake")
+    (npm / "claude.cmd").write_text('@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n', encoding="utf-8")
+    env = dict(os.environ, PATH=str(npm), USERPROFILE=str(tmp), HOME=str(tmp))
+    p = subprocess.run([str(a / RELAY), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
+    found = json.loads(p.stdout or b"{}")
+    check("find flag: the target of claude.cmd", found.get("found") and found.get("kind") == "shim" and found.get("program", "").endswith("bin\\claude.exe"), repr(p.stdout[-300:]))
+    p = subprocess.run([str(a / RELAY), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+    out = p.stdout.split(b"\n")[:-1]
+    check("search: an npm claude.cmd is run through its target", p.returncode == 7 and out and json.loads(out[0]).get("type") == "fake", repr(p.stderr[-200:]))
+
+
+def unix_search(tmp: Path, a: Path, b: Path) -> None:
+    """The names on macOS: a link on PATH (npm, the native installer), never a file without the right to run."""
+    links = tmp / "links"
+    links.mkdir()
+    (links / "claude").symlink_to(b / CLAUDE)
+    no_run = tmp / "norun"
+    no_run.mkdir()
+    (no_run / "claude").write_text("text", encoding="utf-8")
+    env = dict(os.environ, PATH=f"{no_run}:{links}", HOME=str(tmp))
+    p = subprocess.run([str(a / RELAY), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
+    check("find flag: a link on PATH, not a file that cannot run", json.loads(p.stdout or b"{}") == {"found": True, "kind": "exe", "program": str(links / "claude"), "target": None}, repr(p.stdout[-300:]))
+    # An app that Finder starts has a short PATH: the native installer's folder is found anyway.
+    native = tmp / ".local" / "bin"
+    native.mkdir(parents=True)
+    (native / "claude").symlink_to(b / CLAUDE)
+    p = subprocess.run([str(a / RELAY), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=dict(env, PATH="/usr/bin:/bin"))
+    check("find flag: ~/.local/bin without PATH", json.loads(p.stdout or b"{}").get("program") == str(native / "claude"), repr(p.stdout[-300:]))
+    shutil.rmtree(tmp / ".local")
+
+
+# A Claude Code in a folder that every search reads (macOS): the searches below then find it.
+HOME_CLAUDE = not WINDOWS and any(os.access(p, os.X_OK) for p in ("/opt/homebrew/bin/claude", "/usr/local/bin/claude"))
+
+
 def test_failsafe_and_search() -> None:
     core = FakeCore()
     with tempfile.TemporaryDirectory() as d:
         tmp = Path(d)
-        shutil.copy2(BUILT, tmp / "v.exe")
-        code, out = run(tmp / "v.exe", [VERSION_FLAG], b"")
+        shutil.copy2(BUILT, tmp / f"v{EXE}")
+        code, out = run(tmp / f"v{EXE}", [VERSION_FLAG], b"")
         check("version flag: the relay answers itself", code == 0 and out == [RELAY_VERSION.encode()], repr(out))
 
         # B: a relay named claude.exe that runs the fake claude unchanged (plain).
         b = tmp / "b"
         b.mkdir()
-        setup(b, core=core.addr, plain="on").rename(b / "claude.exe")
+        setup(b, core=core.addr, plain="on").rename(b / CLAUDE)
         # A: a relay without a settings file, which must find B on PATH.
         a = tmp / "a"
         a.mkdir()
-        shutil.copy2(BUILT, a / "solomons-ring-relay.exe")
-        env = dict(os.environ, PATH=str(b), USERPROFILE=str(tmp))
-        p = subprocess.run([str(a / "solomons-ring-relay.exe"), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
+        shutil.copy2(BUILT, a / RELAY)
+        env = dict(os.environ, PATH=str(b), USERPROFILE=str(tmp), HOME=str(tmp))
+        p = subprocess.run([str(a / RELAY), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
         out = p.stdout.split(b"\n")[:-1]
         check("search: claude.exe found on PATH", p.returncode == 7 and out and json.loads(out[0]).get("type") == "fake", repr(p.stderr[-200:]))
         check("no settings file: the chat runs unchanged", out[2:] == ORIGINAL and json.loads(out[0])["argv"] == CHAT and not core.requests and not core.reports)
@@ -261,30 +315,20 @@ def test_failsafe_and_search() -> None:
         # C: a relay named claude.exe alone on PATH must not start itself.
         c = tmp / "c"
         c.mkdir()
-        shutil.copy2(BUILT, c / "claude.exe")
-        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp))
-        p = subprocess.run([str(c / "claude.exe"), "--version"], capture_output=True, timeout=30, env=env)
-        check("search: never the relay itself", p.returncode == 127 and b"was found on PATH" in p.stderr, f"{p.returncode} {p.stderr[-200:]!r}")
+        shutil.copy2(BUILT, c / CLAUDE)
+        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp), HOME=str(tmp))
+        p = subprocess.run([str(c / CLAUDE), "--version"], capture_output=True, timeout=30, env=env)
+        check("search: never the relay itself", not HOME_CLAUDE and p.returncode == 127 and b"was found on PATH" in p.stderr or HOME_CLAUDE and p.returncode != 127, f"{p.returncode} {p.stderr[-200:]!r}")
 
-        # D (review after step 4): an npm install has only claude.cmd; the relay runs its target.
-        npm = tmp / "npm"
-        target_dir = npm / "node_modules" / "@anthropic-ai" / "claude-code" / "bin"
-        target_dir.mkdir(parents=True)
-        shutil.copy2(b / "claude.exe", target_dir / "claude.exe")
-        for name in ("solomons-ring-relay.cfg", "core.token"):
-            shutil.copy2(b / name, target_dir / name)
-        shutil.copytree(b / "nfake", target_dir / "nfake")
-        (npm / "claude.cmd").write_text('@ECHO off\r\n"%dp0%\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe"   %*\r\n', encoding="utf-8")
-        env = dict(os.environ, PATH=str(npm), USERPROFILE=str(tmp))
-        p = subprocess.run([str(a / "solomons-ring-relay.exe"), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
-        found = json.loads(p.stdout or b"{}")
-        check("find flag: the target of claude.cmd", found.get("found") and found.get("kind") == "shim" and found.get("program", "").endswith("bin\\claude.exe"), repr(p.stdout[-300:]))
-        p = subprocess.run([str(a / "solomons-ring-relay.exe"), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=env)
-        out = p.stdout.split(b"\n")[:-1]
-        check("search: an npm claude.cmd is run through its target", p.returncode == 7 and out and json.loads(out[0]).get("type") == "fake", repr(p.stderr[-200:]))
-        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp))
-        p = subprocess.run([str(c / "claude.exe"), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
-        check("find flag: nothing found", json.loads(p.stdout or b"{}") == {"found": False}, repr(p.stdout))
+        if not WINDOWS:
+            unix_search(tmp, a, b)
+
+        if WINDOWS:
+            windows_shim(tmp, a, b)
+
+        env = dict(os.environ, PATH=str(c), USERPROFILE=str(tmp), HOME=str(tmp))
+        p = subprocess.run([str(c / CLAUDE), "--solomons-ring-find-claude"], capture_output=True, timeout=30, env=env)
+        check("find flag: never itself", HOME_CLAUDE or json.loads(p.stdout or b"{}") == {"found": False}, repr(p.stdout))
 
         # The user's file wins over the plugin's file, and its change is seen while a chat runs.
         exe = setup(tmp, core=core.addr)
@@ -405,6 +449,23 @@ def test_deadline() -> None:
     core.close()
 
 
+def unix_kill(tmp: Path, exe: Path, env: dict, pid_file: Path) -> None:
+    """A polite end of the relay, and of its whole process group, ends claude too; no watcher stays."""
+    for name, end in (("SIGTERM", lambda p: p.terminate()), ("SIGTERM to the group", lambda p: os.killpg(p.pid, signal.SIGTERM))):
+        pid_file.unlink()
+        p = subprocess.Popen([str(exe), *CHAT, "--linger"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, start_new_session=True)
+        assert p.stdout
+        p.stdout.readline()
+        fake_pid = int(pid_file.read_text())
+        time.sleep(0.2)
+        end(p)
+        p.wait(timeout=10)
+        time.sleep(1.0)
+        check(f"kill: claude dies with the relay ({name})", not alive(fake_pid))
+    left = subprocess.run(["pgrep", "-f", f"{exe} --solomons-ring-watch"], capture_output=True, text=True).stdout
+    check("kill: no watcher stays", left == "", left)
+
+
 def test_kill_and_end() -> None:
     core = FakeCore()
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
@@ -417,10 +478,12 @@ def test_kill_and_end() -> None:
         p.stdout.readline()
         fake_pid = int(pid_file.read_text())
         check("kill: fake claude runs", alive(fake_pid))
-        subprocess.run(["taskkill", "/PID", str(p.pid), "/F"], capture_output=True)  # the relay only, not the tree
+        p.kill()  # the relay only, not the tree (TerminateProcess, SIGKILL)
         p.wait(timeout=10)
         time.sleep(1.0)
         check("kill: claude dies with the relay", not alive(fake_pid))
+        if not WINDOWS:
+            unix_kill(tmp, exe, env, pid_file)
 
         p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         assert p.stdin and p.stdout
@@ -781,8 +844,11 @@ def test_language() -> None:
 if __name__ == "__main__":
     if not BUILT.exists():
         sys.exit("not built: run cargo build --release first")
-    for test in (test_translate, test_fold_off_and_status, test_core_down, test_core_not_ready, test_failsafe_and_search, test_reports, test_settings_in_args,
-                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_reload, test_chain, test_log_rotation, test_question, test_question_descriptions, test_language):
-        test()
+    TESTS = (test_translate, test_fold_off_and_status, test_core_down, test_core_not_ready, test_failsafe_and_search, test_reports, test_settings_in_args,
+                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_reload, test_chain, test_log_rotation, test_question, test_question_descriptions, test_language)
+    # Names (without `test_`) as arguments run only those tests.
+    for test in TESTS:
+        if len(sys.argv) < 2 or test.__name__.removeprefix("test_") in sys.argv[1:]:
+            test()
     print(f"\n{len(FAILS)} failed" if FAILS else "\nall passed")
     sys.exit(1 if FAILS else 0)

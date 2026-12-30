@@ -1,7 +1,7 @@
 // Step 4: the relay at a stable path, its settings file, and the plugin's switches.
 
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -96,7 +96,7 @@ test('relay setup: a plugin without a relay says so', () => {
 });
 
 test('relay settings: no claude line, no core start, the switches, Windows line ends', () => {
-  const text = relayConfig({ dataDir: 'C:\\Data', binDir: 'C:\\Data\\bin', port: 8790, paused: true, fold: false });
+  const text = relayConfig({ dataDir: 'C:\\Data', binDir: 'C:\\Data\\bin', port: 8790, paused: true, fold: false }, 'win32');
   const lines = text.split('\r\n');
   assert.ok(lines.includes('plain = on'));
   assert.ok(lines.includes('fold = off'));
@@ -105,7 +105,17 @@ test('relay settings: no claude line, no core start, the switches, Windows line 
   assert.ok(lines.includes('instruction_file = C:\\Data\\bin\\instruction.md'));
   assert.ok(lines.includes('log_dir = C:\\Data'));
   assert.ok(!lines.some((l) => /^(claude|core_start)\s*=/.test(l)));
-  assert.match(relayConfig({ dataDir: 'C:\\D', binDir: 'C:\\D\\bin', port: 8790, paused: false, fold: true }), /plain = off\r\n[\s\S]*fold = on/);
+  assert.match(relayConfig({ dataDir: 'C:\\D', binDir: 'C:\\D\\bin', port: 8790, paused: false, fold: true }, 'win32'), /plain = off\r\n[\s\S]*fold = on/);
+});
+
+test('relay settings on macOS: its own paths and line ends; the copy can run', () => {
+  const lines = relayConfig({ dataDir: '/data', binDir: '/data/bin', port: 8790, paused: false, fold: true }, 'darwin').split('\n');
+  for (const l of ['plain = off', 'core_token_file = /data/core.token', 'instruction_file = /data/bin/instruction.md', 'log_dir = /data']) assert.ok(lines.includes(l), l);
+  assert.ok(!lines.some((l) => l.endsWith('\r')));
+  if (process.platform !== 'win32') {
+    const { files } = world();
+    assert.ok(statSync(installRelay(files).path).mode & 0o100);
+  }
 });
 
 test('plugin state: defaults, round trip, and a write only on change', () => {

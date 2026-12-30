@@ -1,0 +1,12 @@
+{
+  "language": "ja",
+  "remoteAllowed": ["https://api.platform.preferredai.jp"],
+  "backend": {
+    "type": "openai-compatible",
+    "baseUrl": "https://api.platform.preferredai.jp/v1",
+    "model": "plamo-3.0-translate-trial",
+    "apiKeyEnv": "SOLOMONS_RING_API_KEY",
+    "maxConcurrency": 4,
+    "timeoutMs": 60000
+  }
+}

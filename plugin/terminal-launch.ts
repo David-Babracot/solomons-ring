@@ -7,7 +7,6 @@
 // the real Claude in place of the relay. Orca runs this hook before it adds the MCP servers.
 // Chats never pass through this hook: they keep the relay and the translation.
 
-import { delimiter } from 'node:path';
 import type { FoundClaude } from './support.ts';
 
 const escapeRegExp = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -18,12 +17,13 @@ const normalDir = (d: string) => d.trim().replace(/^"|"$/g, '').replace(/\//g, '
  * one on PATH (the terminal then starts it as with Orca's default Command), else its full path.
  * Null when the relay found no Claude, or found only an npm/pnpm script outside PATH.
  */
-export function replacementFor(found: FoundClaude | null, pathEnv: string | undefined): string | null {
+export function replacementFor(found: FoundClaude | null, pathEnv: string | undefined, platform: NodeJS.Platform = process.platform): string | null {
   if (!found?.found || !found.program) return null;
   // A shim is always found on PATH (or named in the user's settings): `claude` starts it.
   if (found.kind === 'shim') return 'claude';
   const program = found.program;
-  if (!/(^|[\\/])claude\.exe$/i.test(program)) return null;
+  if (!(platform === 'win32' ? /(^|[\\/])claude\.exe$/i : /(^|\/)claude$/).test(program)) return null;
+  const delimiter = platform === 'win32' ? ';' : ':';
   const dir = normalDir(program.replace(/[\\/][^\\/]*$/, ''));
   const onPath = (pathEnv ?? '').split(delimiter).some((d) => d.trim() !== '' && normalDir(d) === dir);
   return onPath ? 'claude' : program;

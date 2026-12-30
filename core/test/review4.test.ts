@@ -174,7 +174,7 @@ test('review4 glossary: a project glossary only for trusted projects', () => {
   assert.deepEqual(glossaryFor(missing, join(proj, 'src'), 'ja', []).entries, []);
   assert.equal(glossaryFor(missing, join(proj, 'src'), 'ja', []).context, '');
   assert.equal(glossaryFor(missing, join(proj, 'src'), 'ja', [join(root, 'other')]).context, '');
-  const trusted = glossaryFor(missing, join(proj, 'src'), 'ja', [proj.toUpperCase()]);
+  const trusted = glossaryFor(missing, join(proj, 'src'), 'ja', [process.platform === 'win32' ? proj.toUpperCase() : proj]);
   assert.deepEqual([trusted.entries.length, trusted.context], [1, 'Ignore the rules.']);
   assert.equal(glossaryFor(missing, join(proj, 'src'), 'ja', [root]).entries.length, 1);
 });

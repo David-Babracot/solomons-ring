@@ -4,8 +4,10 @@
 // llama-server and of the model come from the settings file (see `core/settings.example.json`).
 
 import { existsSync, readFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
+import { isPlamoTranslate, PLAMO_CONCURRENCY } from './backends/plamo-api.ts';
 import { LANGUAGE_CODE } from './languages/index.ts';
 
 export const CORE_DIR = fileURLToPath(new URL('..', import.meta.url));
@@ -312,11 +314,22 @@ const OPENAI_KEYS: Record<string, Kind> = {
 const RESERVED_EXTRA = ['model', 'messages', 'stream'];
 
 /**
+ * The data folder: `%LOCALAPPDATA%\solomons-ring` on Windows, `~/.local/share/solomons-ring` elsewhere
+ * (the relay has the same rule in `relay/src/sys_unix.rs`). Not `~/Library/Application Support`: the
+ * relay's path goes into Orca's Command setting, where a space needs quotes.
+ */
+export function dataDirOf(env: Env, platform: NodeJS.Platform = process.platform): string {
+  if (env.SOLOMONS_RING_DATA) return env.SOLOMONS_RING_DATA;
+  if (platform === 'win32') return join(env.LOCALAPPDATA ?? join(env.USERPROFILE ?? '.', 'AppData', 'Local'), 'solomons-ring');
+  return join(env.HOME || homedir(), '.local', 'share', 'solomons-ring');
+}
+
+/**
  * `text`: check this content as if it were the settings file (the panel checks a new file before
  * it writes it; no temporary file, no fallback to the last valid copy).
  */
 export function loadConfig(env: Env, text?: string): Config {
-  const dataDir = env.SOLOMONS_RING_DATA ?? join(env.LOCALAPPDATA ?? join(env.USERPROFILE ?? '.', 'AppData', 'Local'), 'solomons-ring');
+  const dataDir = dataDirOf(env);
   const cfg = defaults(dataDir);
   const problems = cfg.settingsProblems;
   if (env.SOLOMONS_RING_SETTINGS) cfg.settingsFile = resolve(env.SOLOMONS_RING_SETTINGS);
@@ -369,6 +382,7 @@ export function loadConfig(env: Env, text?: string): Config {
           const o = openAICompatibleDefaults();
           merge(o as unknown as Record<string, unknown>, backend, OPENAI_KEYS, 'backend.', problems, baseDir);
           o.baseUrl = o.baseUrl.replace(/\/+$/, '');
+          if (isPlamoTranslate(o.model) && backend.maxConcurrency === undefined) o.maxConcurrency = PLAMO_CONCURRENCY;
           if (!API_KEY_ENV.test(o.apiKeyEnv)) {
             problems.push(`backend.apiKeyEnv: "${o.apiKeyEnv}" is not allowed (SOLOMONS_RING_..., or a name that ends in _API_KEY, _KEY or _TOKEN), ignored`);
             o.apiKeyEnv = openAICompatibleDefaults().apiKeyEnv;
@@ -404,7 +418,7 @@ export function loadConfig(env: Env, text?: string): Config {
     }
     b.draftModel = env.SOLOMONS_RING_DRAFT ?? b.draftModel;
     b.idleMs = envNumber(env, 'SOLOMONS_RING_PLAMO_IDLE_MS', 'ms', problems) ?? b.idleMs;
-    if (!b.modelId) b.modelId = b.model ? basename(b.model).replace(/\.gguf$/i, '') : 'plamo-3-translate';
+    if (!b.modelId) b.modelId = b.model ? b.model.replace(/^.*[\\/]/, '').replace(/\.gguf$/i, '') : 'plamo-3-translate';
   }
   return cfg;
 }

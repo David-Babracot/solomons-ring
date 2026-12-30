@@ -4,6 +4,8 @@
 // never breaks the Command setting, and the relay stays (and runs `claude` unchanged) after the
 // plugin is removed.
 //
+// On macOS the folder is `~/.local/share/solomons-ring/bin/`, and the program has no `.exe`.
+//
 // Windows locks the file of a running program against writing and deleting, but allows a rename.
 // When chats run through the old relay, its file is renamed to `solomons-ring-relay.<n>.old` and
 // the new file takes the name; old files that are no longer in use are deleted (the logic of
@@ -11,11 +13,14 @@
 // so a chat that starts during the copy never runs half a file.
 
 import { createHash } from 'node:crypto';
-import { copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, posix, win32 } from 'node:path';
 import { LOCALE_TAG } from './i18n.ts';
 
-export const RELAY_EXE = 'solomons-ring-relay.exe';
+export const RELAY_EXE = process.platform === 'win32' ? 'solomons-ring-relay.exe' : 'solomons-ring-relay';
+/** The systems that a relay exists for; `relay/dist/<platform>-<arch>/` holds its program. */
+export const RELAY_SUPPORTED = process.platform === 'win32' || process.platform === 'darwin';
+export const RELAY_PLATFORM = `${process.platform}-${process.arch}`;
 export const RELAY_CFG = 'solomons-ring-relay.cfg';
 export const RELAY_USER_CFG = 'solomons-ring-relay.user.cfg';
 export const INSTRUCTION = 'instruction.md';
@@ -69,6 +74,8 @@ export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
     // A name of this worker run: two workers never share the staging file.
     const fresh = `${target}.${process.pid}.new`;
     copyFileSync(files.sourceExe, fresh);
+    // A download or an archive may have lost the right to run (no effect on Windows).
+    chmodSync(fresh, 0o755);
     try {
       replaceTarget(fresh, target, files.binDir, fs);
     } finally {
@@ -125,7 +132,8 @@ export interface RelayOptions {
  * Claude Code update moves it) and no `core_start` (only the worker starts the core; the decision
  * of 2026-12-06). The user's own lines go into `solomons-ring-relay.user.cfg`, which wins.
  */
-export function relayConfig(o: RelayOptions): string {
+export function relayConfig(o: RelayOptions, platform: NodeJS.Platform = process.platform): string {
+  const { join } = platform === 'win32' ? win32 : posix;
   const on = (v: boolean) => (v ? 'on' : 'off');
   return [
     "# Written by the Solomon's Ring plugin; it is written again when the plugin starts and when",
@@ -143,7 +151,7 @@ export function relayConfig(o: RelayOptions): string {
     'log = on',
     `log_dir = ${o.dataDir}`,
     '',
-  ].join('\r\n');
+  ].join(platform === 'win32' ? '\r\n' : '\n');
 }
 
 /** Writes a file only when its text changes (the relay reloads its settings by modification time). */

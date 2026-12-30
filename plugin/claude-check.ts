@@ -8,7 +8,7 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdtempSync } from 'node:fs';
 import { rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { extname, isAbsolute, join } from 'node:path';
+import { extname, join, posix, win32 } from 'node:path';
 import { withoutRuntimeSwitches } from './node-program.ts';
 import { withWindowsDefaults } from './windows-env.ts';
 
@@ -28,7 +28,8 @@ const sameFile = (a: string, b: string) => a.replace(/\//g, '\\').toLowerCase() 
  * refuses everything that is not an absolute path to an existing program: a `.cmd` or `.bat`
  * (cmd.exe would read the arguments), the relay itself, a relative path.
  */
-export function launchFrom(answer: unknown, relayExe: string, exists: (p: string) => boolean = existsSync): FindResult {
+export function launchFrom(answer: unknown, relayExe: string, exists: (p: string) => boolean = existsSync, platform: NodeJS.Platform = process.platform): FindResult {
+  const { isAbsolute } = platform === 'win32' ? win32 : posix;
   const a = answer as { found?: unknown; kind?: unknown; program?: unknown; target?: unknown } | null;
   if (!a || a.found !== true || typeof a.program !== 'string') return { ok: false, reason: 'claude-not-found' };
   const program = a.program;

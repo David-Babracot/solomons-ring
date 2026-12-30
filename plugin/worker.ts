@@ -21,7 +21,7 @@ import { VERSION } from '../core/src/version.ts';
 import { CoreManager, statusOf, type Health } from './core-manager.ts';
 import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, type Strings } from './i18n.ts';
 import type { CheckGroupsAnswer, CheckStatus, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
-import { installRelay, RELAY_CFG, RELAY_EXE, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
+import { installRelay, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
 import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
 import { check as checkTranslation } from '../core/src/checks.ts';
@@ -35,12 +35,12 @@ import { withWindowsDefaults } from './windows-env.ts';
 const SERVER = fileURLToPath(new URL('../core/src/server.ts', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 /**
- * The relay that this plugin carries (Windows x64 for now): a release has the one built by GitHub
+ * The relay that this plugin carries for this system: a release has the one built by GitHub
  * Actions in `relay/dist/`; a development folder may have one built on this PC in the ignored
  * `relay/dist-local/` (`relay/dist.py`), which then wins.
  */
-const RELAY_LOCAL = join(PLUGIN_ROOT, 'relay', 'dist-local', 'win32-x64', RELAY_EXE);
-const RELAY_SOURCE = existsSync(RELAY_LOCAL) ? RELAY_LOCAL : join(PLUGIN_ROOT, 'relay', 'dist', 'win32-x64', RELAY_EXE);
+const RELAY_LOCAL = join(PLUGIN_ROOT, 'relay', 'dist-local', RELAY_PLATFORM, RELAY_EXE);
+const RELAY_SOURCE = existsSync(RELAY_LOCAL) ? RELAY_LOCAL : join(PLUGIN_ROOT, 'relay', 'dist', RELAY_PLATFORM, RELAY_EXE);
 const CHECK_MS = 30_000;
 /** The model of the translation check (DESIGN-translation-check.md section 6.2). */
 const CHECK_MODEL = 'sonnet';
@@ -161,7 +161,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const key = keyForCore();
       if (key && cfg.backend.type === 'openai-compatible') env[cfg.backend.apiKeyEnv] = key;
       const program = nodeProgram({ execPath: process.execPath, bun: process.versions.bun, path: process.env.PATH });
-      if (!program) throw new Error('no program that can run the core: neither Orca.exe nor node.exe was found');
+      if (!program) throw new Error('no program that can run the core: neither Orca nor Node was found');
       const child = spawn(program, ['--disable-warning=ExperimentalWarning', SERVER], {
         cwd: cfg.dataDir,
         env,
@@ -176,13 +176,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     log: (msg) => orca.log(msg),
   });
 
-  // The relay at its stable path, for Orca's Command setting (step 4). The relay is Windows-only.
+  // The relay at its stable path, for Orca's Command setting (step 4). The relay is for Windows and macOS.
   const binDir = join(cfg.dataDir, 'bin');
   const relayPath = join(binDir, RELAY_EXE);
   let relayInstall: RelayInstall = { status: 'no-source', path: relayPath };
   let relayCopyVersion: string | null = null;
   const writeRelaySettings = () => {
-    if (process.platform !== 'win32') return;
+    if (!RELAY_SUPPORTED) return;
     try {
       const text = relayConfig({ dataDir: cfg.dataDir, binDir, port: cfg.port, ...readPluginState(cfg.dataDir) });
       if (writeIfChanged(join(binDir, RELAY_CFG), text)) orca.log('relay settings written');
@@ -191,7 +191,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
   const setupRelay = async () => {
-    if (process.platform !== 'win32') return;
+    if (!RELAY_SUPPORTED) return;
     relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: join(PLUGIN_ROOT, 'relay', 'instruction.md'), binDir });
     if (relayInstall.status === 'installed') orca.log(`relay copied to ${relayInstall.path}`);
     else if (relayInstall.status !== 'current') orca.log(`relay: ${relayInstall.status}${relayInstall.detail ? `: ${relayInstall.detail}` : ''}`);
@@ -210,7 +210,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // New Claude terminals start the real Claude instead of the relay, so Orca gives them its MCP
   // servers (`terminal-launch.ts`). The hook has 2 s: it uses the last answer of the relay and asks
   // again in the background when that answer is old. Chats never reach this hook.
-  if (process.platform === 'win32') {
+  if (RELAY_SUPPORTED) {
     claudeFound().catch(() => {});
     orca.hooks.on('agent.launch.before', (event, next) => {
       if (event.agent !== 'claude') return next();
@@ -311,10 +311,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       apiKey: { set: Boolean(apiKey), origin: apiKey ? apiKeyOrigin : null, protection },
       relay: {
         path: asCommand(relayPath),
-        install: process.platform === 'win32' ? relayInstall.status : 'not-windows',
+        install: RELAY_SUPPORTED ? relayInstall.status : 'unsupported',
         ...(relayInstall.detail ? { detail: relayInstall.detail } : {}),
         version: relayCopyVersion,
-        claude: process.platform === 'win32' ? await claudeFound() : null,
+        claude: RELAY_SUPPORTED ? await claudeFound() : null,
       },
       seen: {
         version: seen?.version ?? null,

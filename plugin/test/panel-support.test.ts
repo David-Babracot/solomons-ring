@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { loadConfig } from '../../core/src/config.ts';
-import { format, loadStrings, primaryOf, safeLocale } from '../i18n.ts';
+import { format, loadStrings, primaryOf, safeLocale, forPlatform } from '../i18n.ts';
 import { orcaLabels } from '../panel/orca-labels.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings, type SettingsForm } from '../settings-form.ts';
 import { diagnosticsText, hideHome, lastLines, scanServers, settingsForReport } from '../support.ts';
@@ -192,7 +192,8 @@ test('diagnostics (review after step 4): settings from an allowlist, no secrets'
 test('diagnostics (step 5c): the home folder with the user name is hidden in every form', () => {
   const home = 'C:' + '\\Users\\Alice'; // synthetic; privacy-check: allow
   const text = `a ${home}\\x b ${home.replace(/\\/g, '/')}/y c ${JSON.stringify(home + '\\z')} d c:\\users\\alice\\w`; // privacy-check: allow
-  const out = hideHome(text, home);
+  const out = hideHome(text, home, '%USERPROFILE%');
+  assert.equal(hideHome('see /home/alice/x', '/home/alice', '~'), 'see ~/x'); // synthetic; privacy-check: allow
   assert.doesNotMatch(out, /alice/i);
   assert.equal(out.match(/%USERPROFILE%/g)?.length, 4);
 });
@@ -256,4 +257,10 @@ test('diagnostics: the end of a large log, filled up from the part that was put 
   writeFileSync(`${log}.1`, 'old 1\nold 2\n');
   writeFileSync(log, 'new 1\n');
   assert.equal(lastLines(log, 2), 'old 2\nnew 1');
+});
+
+test('strings: folders are named as on this system', () => {
+  const s = { a: 'Delete %LOCALAPPDATA%\\solomons-ring; shown as %USERPROFILE%.' };
+  assert.deepEqual(forPlatform(s, 'win32'), s);
+  assert.deepEqual(forPlatform(s, 'darwin'), { a: 'Delete ~/.local/share/solomons-ring; shown as ~.' });
 });

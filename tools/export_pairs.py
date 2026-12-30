@@ -26,6 +26,8 @@ class Refused(Exception):
 
 
 def standard_dir(env) -> Path:
+    if os.name != 'nt' and not env.get('LOCALAPPDATA'):
+        return Path(env.get('HOME') or Path.home()) / '.local' / 'share' / 'solomons-ring'
     local = env.get('LOCALAPPDATA') or str(Path(env.get('USERPROFILE') or '.') / 'AppData' / 'Local')
     return Path(local) / 'solomons-ring'
 

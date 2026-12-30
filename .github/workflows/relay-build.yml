@@ -1,5 +1,5 @@
-# Builds the relay that releases carry (relay/dist/win32-x64/solomons-ring-relay.exe), started by
-# hand. A program built on a PC keeps paths of that PC, so the published relay is always built
+# Builds the relays that releases carry (relay/dist/win32-x64/solomons-ring-relay.exe and
+# relay/dist/darwin-arm64/solomons-ring-relay), started by hand. A program built on a PC keeps paths of that PC, so the published relay is always built
 # here. The build is attested (GitHub's build provenance), so anyone can check that a file came
 # from this workflow and this commit:
 #   gh attestation verify relay/dist/win32-x64/solomons-ring-relay.exe --repo <owner>/<repo>
@@ -16,7 +16,12 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    strategy:
+      matrix:
+        include:
+          - { os: windows-latest, platform: win32-x64, file: solomons-ring-relay.exe }
+          - { os: macos-latest, platform: darwin-arm64, file: solomons-ring-relay }
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
@@ -28,7 +33,7 @@ jobs:
         shell: pwsh
         run: |
           # Paths of the build machine become short neutral names in the program.
-          $env:RUSTFLAGS = "--remap-path-prefix=${env:GITHUB_WORKSPACE}=src --remap-path-prefix=${env:USERPROFILE}=home"
+          $env:RUSTFLAGS = "--remap-path-prefix=${env:GITHUB_WORKSPACE}=src --remap-path-prefix=${HOME}=home"
           cargo build --release --locked --manifest-path relay/Cargo.toml
 
       - name: Tests of the relay
@@ -37,24 +42,24 @@ jobs:
       - name: Stage the program and its SHA-256
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out/win32-x64 | Out-Null
-          Copy-Item relay/target/release/solomons-ring-relay.exe out/win32-x64/
-          $hash = (Get-FileHash out/win32-x64/solomons-ring-relay.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  solomons-ring-relay.exe" | Set-Content -Encoding ascii out/win32-x64/solomons-ring-relay.exe.sha256
+          New-Item -ItemType Directory -Force out/${{ matrix.platform }} | Out-Null
+          Copy-Item relay/target/release/${{ matrix.file }} out/${{ matrix.platform }}/
+          $hash = (Get-FileHash out/${{ matrix.platform }}/${{ matrix.file }} -Algorithm SHA256).Hash.ToLower()
+          "$hash  ${{ matrix.file }}" | Set-Content -Encoding ascii out/${{ matrix.platform }}/${{ matrix.file }}.sha256
           "SHA-256 of the relay: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Privacy check of the program
-        run: python -X utf8 tools/privacy_check.py --files out/win32-x64/solomons-ring-relay.exe
+        run: python -X utf8 tools/privacy_check.py --files out/${{ matrix.platform }}/${{ matrix.file }}
 
       - name: Attest the build
         # Attestations need a public repository on GitHub's free plan.
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: out/win32-x64/solomons-ring-relay.exe
+          subject-path: out/${{ matrix.platform }}/${{ matrix.file }}
 
       - uses: actions/upload-artifact@v4
         with:
-          name: relay-win32-x64
+          name: relay-${{ matrix.platform }}
           path: out/
           if-no-files-found: error

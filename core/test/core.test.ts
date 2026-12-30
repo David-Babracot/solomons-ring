@@ -350,6 +350,7 @@ test('config: the example settings file has no problems', () => {
 });
 
 test('config: the settings file, its problems, and environment variables over it', () => {
+  const SERVER = process.platform === 'win32' ? 'C:\\llm\\llama-server.exe' : '/llm/llama-server';
   const dir = mkdtempSync(join(tmpdir(), 'sr-cfg-'));
   writeFileSync(
     join(dir, 'settings.json'),
@@ -358,13 +359,13 @@ test('config: the settings file, its problems, and environment variables over it
         port: 8799,
         language: 'ko',
         colour: 'red',
-        backend: { type: 'llama-server', server: 'C:\\llm\\llama-server.exe', model: 'models\\plamo-3-translate-31b-Q4_K_M.gguf', needFreeMiB: 'much', scanPorts: [8095] },
+        backend: { type: 'llama-server', server: SERVER, model: join('models', 'plamo-3-translate-31b-Q4_K_M.gguf'), needFreeMiB: 'much', scanPorts: [8095] },
       }),
   );
   const cfg = loadConfig({ SOLOMONS_RING_DATA: dir });
   assert.equal(cfg.port, 8799);
   assert.equal(cfg.language, 'ko');
-  assert.equal(llama(cfg).server, 'C:\\llm\\llama-server.exe');
+  assert.equal(llama(cfg).server, SERVER);
   assert.equal(llama(cfg).model, join(dir, 'models', 'plamo-3-translate-31b-Q4_K_M.gguf'));
   assert.equal(llama(cfg).modelId, 'plamo-3-translate-31b-Q4_K_M');
   assert.deepEqual(llama(cfg).scanPorts, [8095]);

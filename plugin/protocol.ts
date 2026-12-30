@@ -41,7 +41,7 @@ export interface PanelState {
   /** claude: what the relay copy would start (null: the relay could not say). */
   relay: {
     path: string;
-    install: 'installed' | 'current' | 'no-source' | 'failed' | 'not-windows';
+    install: 'installed' | 'current' | 'no-source' | 'failed' | 'unsupported';
     detail?: string;
     version: string | null;
     claude: { found: boolean; kind?: string; program?: string } | null;

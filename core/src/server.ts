@@ -6,7 +6,7 @@
 // when idle (step 2).
 
 import { spawn } from 'node:child_process';
-import { appendFileSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
+import { appendFileSync, chmodSync, copyFileSync, existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { startCore } from './app.ts';
@@ -25,6 +25,14 @@ if (process.argv.includes('--detach')) {
 }
 
 mkdirSync(config.dataDir, { recursive: true });
+// The cache holds reply text: only this user may read the folder (Windows: the profile's own rights).
+if (process.platform !== 'win32') {
+  try {
+    chmodSync(config.dataDir, 0o700);
+  } catch {
+    // Not our folder (SOLOMONS_RING_DATA): its rights stay.
+  }
+}
 const logFile = join(config.dataDir, 'core.log');
 /** The log holds events and numbers only, never reply text. */
 function log(msg: string): void {

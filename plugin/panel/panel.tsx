@@ -221,7 +221,7 @@ function factsOf(s: PanelState): Facts {
     core: s.core.kind === 'ready' ? 'success' : s.core.kind === 'failed' ? 'danger' : 'neutral',
     // Not set up yet: yellow (a task), not red (an error).
     translator: !b ? 'neutral' : b.notReady === 'unconfigured' ? 'warning' : b.notReady ? 'danger' : b.lastError ? 'danger' : 'success',
-    relay: s.relay.install === 'not-windows' ? 'neutral' : relayOk && s.relay.claude?.found !== false ? 'success' : 'danger',
+    relay: s.relay.install === 'unsupported' ? 'neutral' : relayOk && s.relay.claude?.found !== false ? 'success' : 'danger',
     seen: seenOk === null ? (s.seen.lastChatAt === null ? 'warning' : 'neutral') : seenOk ? 'success' : 'warning',
     relayOk,
     seenOk,
@@ -391,8 +391,8 @@ function StatusTab({ s }: { s: PanelState }) {
             tone={f.relay}
             name={t('check.relay')}
             value={
-              s.relay.install === 'not-windows'
-                ? t('value.notWindows')
+              s.relay.install === 'unsupported'
+                ? t('value.unsupported')
                 : !f.relayOk
                   ? t('value.error')
                   : claude && !claude.found
@@ -443,7 +443,7 @@ function StatusTab({ s }: { s: PanelState }) {
         </Callout>
       ) : null}
 
-      {s.relay.install !== 'not-windows' && !f.relayOk ? (
+      {s.relay.install !== 'unsupported' && !f.relayOk ? (
         <Callout tone="danger" icon="error" title={t('check.relay')}>
           <Text size="sm">
             {s.relay.install === 'no-source' ? t('check.relay.missing', { detail: s.relay.detail ?? '' }) : t('check.relay.failed', { detail: s.relay.detail ?? '' })}
@@ -515,6 +515,9 @@ function originOfUrl(url: string): string | null {
     return null;
   }
 }
+
+/** The PLaMo API with its trial translation model (free until 2027-01-31, input not used for training). */
+const PLAMO_API = { baseUrl: 'https://api.platform.preferredai.jp/v1', model: 'plamo-3.0-translate-trial', extraBody: '' };
 
 function TranslatorTab({ s }: { s: PanelState }) {
   const f = read(draft) ?? s.form;
@@ -604,7 +607,11 @@ function TranslatorTab({ s }: { s: PanelState }) {
                     </Button>
                   ))
                 : null}
+              <Button size="sm" variant="outline" disabled={read(busy) !== null} onPress={() => edit(PLAMO_API)}>
+                {t('settings.plamo.use')}
+              </Button>
             </Row>
+            {f.baseUrl.trim() === PLAMO_API.baseUrl ? <Text size="sm" muted>{t('settings.plamo.note')}</Text> : null}
             {found && found.length === 0 ? <Text size="sm" muted>{t('settings.scan.none')}</Text> : null}
             <Input label={t('settings.baseUrl')} value={f.baseUrl} placeholder="http://127.0.0.1:11434/v1" onChange={(v) => edit({ baseUrl: v })} />
             <Text size="xs" muted>{t('settings.baseUrl.examples')}</Text>

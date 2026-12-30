@@ -86,7 +86,19 @@ export interface StringsOptions {
 /** Texts that must stay English: the sample sentence is what the translator test translates. */
 const KEEP_ENGLISH = new Set(['check.translator.sample']);
 
+/** The texts name folders as on Windows; on another system they get the names of that system. */
+export function forPlatform(strings: Strings, platform: NodeJS.Platform = process.platform): Strings {
+  if (platform === 'win32') return strings;
+  const local = (s: string) => s.replaceAll('%LOCALAPPDATA%\\solomons-ring', '~/.local/share/solomons-ring').replaceAll('%USERPROFILE%', '~');
+  return Object.fromEntries(Object.entries(strings).map(([k, v]) => [k, local(v)]));
+}
+
 export async function loadStrings(o: StringsOptions): Promise<LoadedStrings> {
+  const loaded = await loadTexts(o);
+  return { ...loaded, strings: forPlatform(loaded.strings) };
+}
+
+async function loadTexts(o: StringsOptions): Promise<LoadedStrings> {
   const english = readStrings(join(o.pluginRoot, 'plugin', 'locales', 'en.json')) ?? {};
   const locale = safeLocale(o.locale);
   const primary = primaryOf(locale);
