@@ -50,6 +50,7 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 - **Pause** (panel or command): new replies stay English. A running chat keeps the English instruction until Orca restarts it.
 - **Show or hide the English original** under each translation.
 - **The document tool**: switch on the MCP server `solomons-ring` in Orca's settings for MCP servers; then ask an agent to translate a Markdown file with `translate_document`.
+  In a Claude chat, this then happens without a request: Claude writes a report, summary, research result, comparison, plan or memo that you ask for as a Markdown file in English, and makes the translated copy. Project files such as `README.md` get no copy. To change this for one document, say so in your request, for example "write it directly in Japanese, no translation". This is an instruction to Claude, so Claude can sometimes decide differently.
 - Commands: open the panel, pause, fold, copy diagnostics, restart the service, clear the stored translations.
 
 ## Privacy
@@ -57,7 +58,7 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/solomons-ring`, and `%USERPROFILE%` is `~`.
 
 - **On your PC**: the translation service, its cache of translations with their English text (`%LOCALAPPDATA%\solomons-ring\core.sqlite`) and its logs (events and numbers, never conversation text). **Clear the stored translations** removes the cached text from the disk.
-- **Your translator** receives the text of Claude's replies. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
+- **Your translator** receives the text of Claude's replies and of each document that `translate_document` translates, also when Claude calls the tool without a request from you. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
 - **The PLaMo API** (its pages, read on 2026-12-30): the model `plamo-3.0-translate-trial` is free until January 31, 2027, and its input is not used for training, also on the Free plan. The model `plamo-3.0-translate` is charged by plan, and on the Free plan its input is stored and used for training.
 - **API keys** stay in Orca's encrypted secrets, never in a file.
 - **Project dictionaries** (`.solomons-ring/glossary.txt` in a project) are used only for folders listed in `trustedProjects` in the settings, because their lines go into the translator's prompt.
