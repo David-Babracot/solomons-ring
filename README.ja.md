@@ -73,13 +73,13 @@ macOS では、以下の `%LOCALAPPDATA%\solomons-ring` は `~/.local/share/solo
 
 ## 制限事項
 
-- 今のところWindowsとmacOSのみです。公開している中継プログラムはWindows用です。Macでは、リリースに含まれるまで自分でビルドしてください（`docs/DEVELOPMENT.md` の macOS の節）。
+- 今のところWindows（x64）とmacOS（Appleシリコン）のみです。
 - このバージョンでは、Claudeのチャットでチャット翻訳が動作します（他のエージェントへの対応は今後のバージョンでの目標です）。ターミナルでは中継プログラムを使いません。新しく開く Claude のターミナルでは、プラグインが Claude を直接起動するので（Orca のフック `agent.launch.before`）、Orca の MCP サーバーも使えます。ただし、Orca が再開したターミナルのセッションは中継プログラムを通して起動するため、Orca の MCP サーバーは渡されません。このためにプラグインは、Orca がターミナルで起動するすべてのエージェントのコマンドラインを受け取ります。変更するのは Claude のコマンドラインの、中継プログラムのパスの部分だけです。ドキュメントツールはすべてのエージェントで動作します。
 - 中継プログラムはClaude Codeの出力形式を読み取っています。Claude Codeが形式を変更した場合、返信は英語のままとなり、パネルに警告が表示されます。プラグインのアップデートをご確認ください。
 
 ## 中継プログラムを確認する
 
-中継プログラム（`relay/dist/win32-x64/solomons-ring-relay.exe`）は、このリポジトリのGitHub Actionsワークフロー `relay-build` によってビルドされており、個人のPCでビルドされることはありません。GitHubのコマンドラインを使えば、そのファイルが当該ワークフローで生成されたものであることを確認できます。
+中継プログラム（`relay/dist/win32-x64/solomons-ring-relay.exe`、macOSでは `relay/dist/darwin-arm64/solomons-ring-relay`）は、このリポジトリのGitHub Actionsワークフロー `relay-build` によってビルドされており、個人のPCでビルドされることはありません。GitHubのコマンドラインを使えば、そのファイルが当該ワークフローで生成されたものであることを確認できます。
 
 ```
 gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-ring

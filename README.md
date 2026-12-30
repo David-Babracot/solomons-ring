@@ -72,13 +72,13 @@ On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/sol
 
 ## Limits
 
-- Windows and macOS only so far. The published relay is for Windows; on a Mac, build it until a release carries it (`docs/DEVELOPMENT.md`, macOS).
+- Windows (x64) and macOS (Apple silicon) only so far.
 - In this version, chat translation works in Claude chats (other agents are a goal for later versions); terminals do not use the relay: for a new Claude terminal, the plugin starts Claude directly (Orca's hook `agent.launch.before`), so it gets Orca's MCP servers; a terminal session that Orca resumes still starts through the relay and gets no MCP servers from Orca. To do this, the plugin sees the command line of every agent that Orca starts in a terminal; it changes only Claude's, and only the relay's path in it. The document tool works for every agent.
 - The relay reads Claude Code's output format. When Claude Code changes it, replies stay English and the panel shows a warning; look for an update of the plugin.
 
 ## Check the relay program
 
-The relay (`relay/dist/win32-x64/solomons-ring-relay.exe`) is built by this repository's GitHub Actions workflow `relay-build`, never on a personal PC. With the GitHub command line you can check that a file came from that workflow:
+The relay (`relay/dist/win32-x64/solomons-ring-relay.exe`, on macOS `relay/dist/darwin-arm64/solomons-ring-relay`) is built by this repository's GitHub Actions workflow `relay-build`, never on a personal PC. With the GitHub command line you can check that a file came from that workflow:
 
 ```
 gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-ring
