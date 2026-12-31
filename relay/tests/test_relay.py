@@ -857,7 +857,8 @@ def test_helpers() -> None:
         check("helpers: claude and its helper run", alive(claude) and alive(helper))
         p.kill()
         p.wait(timeout=10)
-        check("helpers: both end with a killed relay", gone(claude, 3) and gone(helper, 8), f"claude {alive(claude)} helper {alive(helper)}")
+        # The helper ignores the polite end: the watcher ends it after 5 s. A busy computer may need longer.
+        check("helpers: both end with a killed relay", gone(claude, 10) and gone(helper, 20), f"claude {alive(claude)} helper {alive(helper)}")
 
         p, claude, helper = start(**alone)
         assert p.stdin and p.stdout
@@ -865,7 +866,7 @@ def test_helpers() -> None:
         p.stdin.write(b'{"type":"user"}\n')
         p.stdin.flush()
         p.wait(timeout=10)
-        check("helpers: both end when nobody reads the output", gone(claude, 3) and gone(helper, 8), f"claude {alive(claude)} helper {alive(helper)}")
+        check("helpers: both end when nobody reads the output", gone(claude, 10) and gone(helper, 10), f"claude {alive(claude)} helper {alive(helper)}")
 
         if not WINDOWS:
             import fcntl
@@ -876,7 +877,7 @@ def test_helpers() -> None:
             check("helpers: in a terminal claude stays in the group of the relay", os.getpgid(claude) == os.getpgid(p.pid) == p.pid)
             p.kill()
             p.wait(timeout=10)
-            check("helpers: in a terminal claude ends with a killed relay", gone(claude, 3))
+            check("helpers: in a terminal claude ends with a killed relay", gone(claude, 10))
             if alive(helper):
                 os.kill(helper, signal.SIGKILL)
             os.close(slave)

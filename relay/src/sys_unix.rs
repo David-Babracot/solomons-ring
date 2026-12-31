@@ -10,7 +10,7 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::Launch;
 
@@ -21,6 +21,9 @@ pub const NOT_FOUND: &str = "no claude was found on PATH, in ~/.local/bin, /opt/
 /// `<this program> --solomons-ring-watch <pid>`: started by the relay only. A negative number names
 /// a process group, as for `kill`.
 pub const WATCH_FLAG: &str = "--solomons-ring-watch";
+
+/// How long `claude` and its helpers have for a polite end.
+const POLITE: Duration = Duration::from_secs(5);
 
 const SIGKILL: i32 = 9;
 const SIGTERM: i32 = 15;
@@ -123,7 +126,10 @@ pub fn watch(target: &str) {
         if kill(target, SIGTERM) != 0 {
             return;
         }
-        for _ in 0..50 {
+        // By the clock, not by the number of sleeps: macOS stretches the sleeps of a process with a
+        // low priority (50 sleeps of 100 ms took 13 s).
+        let until = Instant::now() + POLITE;
+        while Instant::now() < until {
             thread::sleep(Duration::from_millis(100));
             if kill(target, 0) != 0 {
                 return;
