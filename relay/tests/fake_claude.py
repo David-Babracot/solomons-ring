@@ -1,11 +1,14 @@
 """A stand-in for claude in filter mode. For each input line it prints a fixed set of output
 lines. When the input ends, it exits with code 7. With the argument --linger it ignores the
 end of the input and sleeps, so a test can check that it dies together with the relay.
-FAKE_CLAUDE_LINES names a file whose lines replace the fixed set."""
+FAKE_CLAUDE_LINES names a file whose lines replace the fixed set. FAKE_CLAUDE_HELPER_FILE: it
+starts a helper that ignores a polite end, as an MCP server may, and writes the helper's process id
+into that file."""
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 
@@ -31,6 +34,14 @@ def main() -> int:
     if pid_file:
         with open(pid_file, "w", encoding="utf-8") as f:
             f.write(str(os.getpid()))
+    helper_file = os.environ.get("FAKE_CLAUDE_HELPER_FILE")
+    if helper_file:
+        code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(120)"
+        helper = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        assert helper.stdout
+        helper.stdout.readline()
+        with open(helper_file, "w", encoding="utf-8") as f:
+            f.write(str(helper.pid))
     out.write((json.dumps({"type": "fake", "argv": sys.argv[1:]}) + "\n").encode())
     out.flush()
     lines = LINES

@@ -899,14 +899,22 @@ struct AskQuestionMap {
     /// The key of the answer in the translated card, and in the original.
     id_ja: String,
     id_en: String,
-    /// Option labels: translated -> original.
-    labels: Vec<(String, String)>,
-    /// Original label -> original description, for answers of the form `label — description`.
-    descriptions: Vec<(String, String)>,
+    options: Vec<OptionMap>,
 }
 
-/// Orca 1.4.307 and later send a picked option as `label — description`, at most 1 KiB
-/// (Orca's `optionAnswerWithDescription`); an option without a description sends the label alone.
+/// One option of a question: what Orca can send for the translated card, and the same for the
+/// original card.
+struct OptionMap {
+    label_ja: String,
+    label_en: String,
+    /// Translated and original description, for answers of the form `label — description`.
+    description_ja: Option<String>,
+    description_en: Option<String>,
+}
+
+/// Orca 1.4.307 sends a picked option as `label — description`, at most 1 KiB (Orca's
+/// `optionAnswerWithDescription`); an option without a description sends the label alone. Orca
+/// 1.4.327 sends Claude the label alone in every case.
 const OPTION_ANSWER_MAX_BYTES: usize = 1024;
 const DESCRIPTION_SEPARATOR: &str = " — ";
 
@@ -933,22 +941,29 @@ fn option_answer(label: &str, description: Option<&str>) -> String {
     format!("{prefix}{}…", &detail[..end])
 }
 
-/// One answer string of Orca, for the translated card, in the words of the original card.
+/// One answer string of Orca, for the translated card, in the words of the original card. Only the
+/// whole answer that Orca builds for an option counts: a person can also type a text that starts
+/// with a label and a dash (relay 0.9.1; before, such a text was replaced by the option).
 fn map_option_answer(text: &str, m: &AskQuestionMap) -> String {
-    if let Some((_, en)) = m.labels.iter().find(|(ja, _)| ja == text) {
-        return en.clone();
+    if let Some(o) = m.options.iter().find(|o| o.label_ja == text) {
+        return o.label_en.clone();
     }
-    // `label — description`: the longest translated label that starts the answer wins.
-    let picked = m
-        .labels
-        .iter()
-        .filter(|(ja, _)| !ja.is_empty() && text.strip_prefix(ja.as_str()).is_some_and(|rest| rest.starts_with(DESCRIPTION_SEPARATOR)))
-        .max_by_key(|(ja, _)| ja.len());
-    match picked {
-        Some((_, en)) => option_answer(en, m.descriptions.iter().find(|(l, _)| l == en).map(|(_, d)| d.as_str())),
+    match m.options.iter().find(|o| !o.label_ja.is_empty() && is_option_answer(text, o)) {
+        Some(o) => option_answer(&o.label_en, o.description_en.as_deref()),
         // Text that the person typed (Other) stays as it is.
         None => text.to_owned(),
     }
+}
+
+/// Whether `text` is the `label — description` of this translated option, whole or cut with `…`.
+fn is_option_answer(text: &str, o: &OptionMap) -> bool {
+    let detail = o.description_ja.as_deref().map(str::trim).unwrap_or_default();
+    let Some(rest) = text.strip_prefix(o.label_ja.as_str()).and_then(|rest| rest.strip_prefix(DESCRIPTION_SEPARATOR)) else {
+        return false;
+    };
+    // The place of the cut is Orca's own matter: any beginning of the description counts.
+    let cut = rest.strip_suffix('…').is_some_and(|start| !start.is_empty() && detail.starts_with(start));
+    !detail.is_empty() && (rest == detail || cut)
 }
 
 struct AskEntry {
@@ -1082,12 +1097,19 @@ fn translate_ask(input: &Value, cfg: &Config, shared: &Shared, ticket: &mut u64,
             }
             labels = en_labels.iter().map(|en| (en.clone(), en.clone())).collect();
         }
-        let descriptions = options
-            .iter()
-            .zip(&en_labels)
-            .filter_map(|(o, en)| Some((en.clone(), o.get("description")?.as_str()?.to_owned())))
+        let description = |option: &Value| option.get("description").and_then(Value::as_str).map(str::to_owned);
+        let options = labels
+            .into_iter()
+            .zip(&options)
+            .enumerate()
+            .map(|(oi, ((label_ja, label_en), original))| OptionMap {
+                label_ja,
+                label_en,
+                description_ja: description(&tq[qi]["options"][oi]),
+                description_en: description(original),
+            })
             .collect();
-        maps.push(AskQuestionMap { id_ja, id_en, labels, descriptions });
+        maps.push(AskQuestionMap { id_ja, id_en, options });
     }
     log.note(&format!("question translated strings={} ms={}", fields.len(), t0.elapsed().as_millis()));
     Some(AskEntry { original: input.clone(), translated, questions: maps })
@@ -1170,6 +1192,9 @@ fn run_direct(claude: &Path, prefix: &[OsString], args: &[OsString], chain: &str
 
 #[allow(clippy::too_many_arguments)]
 fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut cfg: Config, cfg_path: &Path, before: u32, chain: &str, log: &Log) -> i32 {
+    // Before anything starts: `core_available` below may start the core, which outlives the chat
+    // (relay 0.9.1; before, only after the start of `claude`).
+    sys::keep_std_handles_private();
     // The path that the reports name: the script of a shim, else the program.
     let claude_path = launch.prefix.first().map(PathBuf::from).unwrap_or_else(|| launch.program.clone());
     // A chat, not a discovery run with `-p`.
@@ -1213,15 +1238,10 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
         }
     }
 
-    let mut child = match Command::new(&launch.program)
-        .args(prefix)
-        .args(&args)
-        .env(CHAIN_ENV, chain)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
+    let mut command = Command::new(&launch.program);
+    command.args(prefix).args(&args).env(CHAIN_ENV, chain).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
+    let group = sys::own_group(&mut command);
+    let mut child = match command.spawn() {
         Ok(child) => child,
         Err(error) => {
             log.note(&format!("cannot start claude: {error}"));
@@ -1229,8 +1249,7 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
             return 127;
         }
     };
-    sys::keep_std_handles_private();
-    let tie = sys::tie_to_relay(&child);
+    let tie = sys::tie_to_relay(&child, group);
     log.note(&format!("filter chat={chat} active={active} claude pid={} ({}) job={}", child.id(), launch.kind, if tie.is_some() { "tied" } else { "NOT tied" }));
     // Reported only once Claude runs (review after step 4); in a thread, so the chat never waits.
     if active {
@@ -1266,8 +1285,10 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
                     break;
                 }
             }
-            let stop = contains(&line, b"\"subtype\":\"interrupt\"");
-            let user = contains(&line, b"\"type\":\"user\"");
+            // Read at the top level: the same words can stand inside a tool result or an answer
+            // (relay 0.9.1).
+            let stop = is_interrupt(&line);
+            let user = top_type(&line) == Some(b"user".as_slice());
             let mut replaced: Option<Vec<u8>> = None;
             if contains(&line, b"\"control_response\"") && contains(&line, b"\"updatedInput\"") {
                 let waiting = {
@@ -1311,6 +1332,9 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
     let mut out_broken = false;
     let mut ticket = 0u64;
     let mut stream = StreamText::default();
+    // The session of the chat, for a question card whose request comes before its tool call: the
+    // request itself names no session (relay 0.9.1).
+    let mut session = String::new();
     // Lines that no byte pattern matched are parsed, up to this many per chat, to see whether
     // Claude Code changed its format (for example spaces in the JSON).
     let mut checks_left = if active { 200u32 } else { 0 };
@@ -1326,6 +1350,14 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
         }
         let mut replaced: Option<Vec<u8>> = None;
         let kind = if line.first() == Some(&b'{') { top_type(&line) } else { None };
+        if active
+            && (kind == Some(b"system".as_slice()) || kind == Some(b"assistant".as_slice()))
+            && let Some(id) = top_string(&line, b"session_id").and_then(|id| std::str::from_utf8(id).ok())
+            && !id.is_empty()
+            && id != session
+        {
+            session = id.to_owned();
+        }
         // Changed settings count from the next reply or question card on: at its first stream
         // event (so `prefetch` and `plain` apply to the whole reply), not at every small piece.
         if active
@@ -1352,7 +1384,7 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
                 replaced = translate_line(&line, &cfg, &shared, &mut ticket, &core_ready, &asks, &reporter, log);
             }
         } else if active && !cfg.plain && cfg.questions && kind == Some(b"control_request".as_slice()) && contains(&line, b"\"AskUserQuestion\"") {
-            replaced = translate_question_request(&line, &cfg, &shared, &mut ticket, &core_ready, &asks, log);
+            replaced = translate_question_request(&line, &session, &cfg, &shared, &mut ticket, &core_ready, &asks, log);
         } else if kind == Some(b"result".as_slice()) {
             shared.0.lock().unwrap().interrupted = false;
         } else if checks_left > 0 && kind.is_none() && line.first() == Some(&b'{') {
@@ -1372,7 +1404,7 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
     drop(reader);
     if out_broken {
         // Nobody reads the output any more, so the session is over.
-        let _ = child.kill();
+        sys::end_claude(&mut child, group);
     }
     let code = match child.wait() {
         Ok(status) => status.code().unwrap_or(1),
@@ -1390,6 +1422,12 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
 /// parsing the line. A `"type":"..."` inside a nested object (for example in a tool's input) does
 /// not count (review after step 4). None when the line has no such key at its top level.
 fn top_type(line: &[u8]) -> Option<&[u8]> {
+    top_string(line, b"type")
+}
+
+/// The same for any key: the raw bytes of its string value (only for values without escapes, such
+/// as types and ids).
+fn top_string<'a>(line: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
     let mut depth = 0usize;
     let mut i = 0usize;
     while i < line.len() {
@@ -1404,7 +1442,7 @@ fn top_type(line: &[u8]) -> Option<&[u8]> {
                 if j >= line.len() {
                     return None;
                 }
-                if depth == 1 && &line[start..j] == b"type" && line.get(j + 1) == Some(&b':') && line.get(j + 2) == Some(&b'"') {
+                if depth == 1 && &line[start..j] == key && line.get(j + 1) == Some(&b':') && line.get(j + 2) == Some(&b'"') {
                     let vs = j + 3;
                     let ve = vs + line[vs..].iter().position(|&b| b == b'"')?;
                     return Some(&line[vs..ve]);
@@ -1423,6 +1461,15 @@ fn top_type(line: &[u8]) -> Option<&[u8]> {
         }
     }
     None
+}
+
+/// A `control_request` of Orca that interrupts the turn. Only a line with the word is parsed.
+fn is_interrupt(line: &[u8]) -> bool {
+    contains(line, b"\"interrupt\"")
+        && serde_json::from_slice::<Value>(trim_eol(line)).is_ok_and(|value| {
+            value.get("type").and_then(Value::as_str) == Some("control_request")
+                && value.get("request").and_then(|r| r.get("subtype")).and_then(Value::as_str) == Some("interrupt")
+        })
 }
 
 /// A line that the byte patterns did not match, but whose type the relay must see: Claude Code
@@ -1476,7 +1523,8 @@ fn ask_entry(input: &Value, tool_id: &str, session: &str, cfg: &Config, shared: 
 }
 
 /// The `can_use_tool` request of AskUserQuestion: Orca builds the card from its input.
-fn translate_question_request(line: &[u8], cfg: &Config, shared: &Shared, ticket: &mut u64, core_ready: &AtomicBool, asks: &AskStore, log: &Log) -> Option<Vec<u8>> {
+#[allow(clippy::too_many_arguments)]
+fn translate_question_request(line: &[u8], session: &str, cfg: &Config, shared: &Shared, ticket: &mut u64, core_ready: &AtomicBool, asks: &AskStore, log: &Log) -> Option<Vec<u8>> {
     let mut value: Value = serde_json::from_slice(trim_eol(line)).ok()?;
     if value.get("type")?.as_str()? != "control_request" {
         return None;
@@ -1491,7 +1539,7 @@ fn translate_question_request(line: &[u8], cfg: &Config, shared: &Shared, ticket
     if shared.0.lock().unwrap().interrupted || !core_is_ready(cfg, core_ready, log) {
         return None;
     }
-    let entry = ask_entry(&input, &tool_id, "", cfg, shared, ticket, asks, log)?;
+    let entry = ask_entry(&input, &tool_id, session, cfg, shared, ticket, asks, log)?;
     {
         let mut st = asks.lock().unwrap();
         if st.by_request.len() > 50 {

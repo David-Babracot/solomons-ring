@@ -1,8 +1,10 @@
 //! The macOS (and Linux) side of the relay. There is no job object here: a small watcher process
-//! (this program with `WATCH_FLAG`) ends `claude` when the relay ends in any way, also by SIGKILL.
+//! (this program with `WATCH_FLAG`) ends `claude` and what `claude` started in its process group
+//! (for example MCP servers) when the relay ends in any way, also by SIGKILL.
 
 use std::env;
-use std::io::{Read, Write};
+use std::fs::File;
+use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -16,7 +18,8 @@ use crate::Launch;
 pub const CLAUDE_FILE: &str = "claude";
 pub const NOT_FOUND: &str = "no claude was found on PATH, in ~/.local/bin, /opt/homebrew/bin or /usr/local/bin";
 
-/// `<this program> --solomons-ring-watch <pid>`: started by the relay only.
+/// `<this program> --solomons-ring-watch <pid>`: started by the relay only. A negative number names
+/// a process group, as for `kill`.
 pub const WATCH_FLAG: &str = "--solomons-ring-watch";
 
 const SIGKILL: i32 = 9;
@@ -53,10 +56,36 @@ impl Tie {
     }
 }
 
-pub fn tie_to_relay(child: &Child) -> Option<Tie> {
+/// Gives `claude` its own process group, so that its helpers can end with it, and says whether it
+/// did. Not in a terminal: there a second group would lose Ctrl+C and could not ask the person.
+pub fn own_group(command: &mut Command) -> bool {
+    // Opens only for a process with a controlling terminal.
+    let alone = File::open("/dev/tty").is_err();
+    if alone {
+        command.process_group(0);
+    }
+    alone
+}
+
+/// What `kill` takes for `claude`: its group, or the process alone.
+fn target_of(child: &Child, group: bool) -> Option<i32> {
+    let pid = i32::try_from(child.id()).ok().filter(|p| *p > 1)?;
+    Some(if group { -pid } else { pid })
+}
+
+/// Ends `claude` at once, with its group. The relay has not waited for it yet, so the number is
+/// still its own.
+pub fn end_claude(child: &mut Child, group: bool) {
+    let ended = target_of(child, group).is_some_and(|target| unsafe { kill(target, SIGKILL) } == 0);
+    if !ended {
+        let _ = child.kill();
+    }
+}
+
+pub fn tie_to_relay(child: &Child, group: bool) -> Option<Tie> {
     let mut watcher = Command::new(env::current_exe().ok()?)
         .arg(WATCH_FLAG)
-        .arg(child.id().to_string())
+        .arg(target_of(child, group)?.to_string())
         .current_dir("/")
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
@@ -69,24 +98,38 @@ pub fn tie_to_relay(child: &Child) -> Option<Tie> {
     Some(Tie { watcher, input })
 }
 
-/// The watcher: waits for the end of the relay, then ends `claude`, first politely.
-pub fn watch(pid: &str) {
-    let Some(pid) = pid.parse::<i32>().ok().filter(|p| *p > 1) else { return };
+/// Waits for the end of the relay. True: the relay is gone; false: it sent the watcher away. A
+/// signal can interrupt the read (EINTR): that is not the end of the relay (relay 0.9.1).
+fn relay_ended(input: &mut impl Read) -> bool {
     let mut byte = [0u8; 1];
-    if matches!(std::io::stdin().read(&mut byte), Ok(1)) {
+    loop {
+        match input.read(&mut byte) {
+            Ok(0) => return true,
+            Ok(_) => return false,
+            Err(error) if error.kind() == ErrorKind::Interrupted => {}
+            Err(_) => return true,
+        }
+    }
+}
+
+/// The watcher: waits for the end of the relay, then ends `claude`, first politely. With a group,
+/// it also ends the helpers that `claude` leaves behind.
+pub fn watch(target: &str) {
+    let Some(target) = target.parse::<i32>().ok().filter(|t| *t > 1 || *t < -1) else { return };
+    if !relay_ended(&mut std::io::stdin()) {
         return;
     }
     unsafe {
-        if kill(pid, SIGTERM) != 0 {
+        if kill(target, SIGTERM) != 0 {
             return;
         }
         for _ in 0..50 {
             thread::sleep(Duration::from_millis(100));
-            if kill(pid, 0) != 0 {
+            if kill(target, 0) != 0 {
                 return;
             }
         }
-        kill(pid, SIGKILL);
+        kill(target, SIGKILL);
     }
 }
 
@@ -136,4 +179,34 @@ pub fn claude_in(dir: &Path, usable: &dyn Fn(&Path) -> bool) -> Option<Launch> {
 /// The way to start Claude for a `claude` entry of the settings.
 pub fn named_claude(path: &Path) -> Option<Launch> {
     runnable(path).then(|| Launch { program: path.to_path_buf(), prefix: Vec::new(), kind: "exe" })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Reads that a signal interrupts, then the given result.
+    struct Interrupted(u32, Option<u8>);
+
+    impl Read for Interrupted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.0 > 0 {
+                self.0 -= 1;
+                return Err(ErrorKind::Interrupted.into());
+            }
+            match self.1 {
+                Some(byte) => {
+                    buf[0] = byte;
+                    Ok(1)
+                }
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn an_interrupted_read_is_not_the_end_of_the_relay() {
+        assert!(!relay_ended(&mut Interrupted(3, Some(b'x'))));
+        assert!(relay_ended(&mut Interrupted(3, None)));
+    }
 }

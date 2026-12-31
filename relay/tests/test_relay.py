@@ -12,6 +12,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -762,10 +763,12 @@ def test_question_descriptions() -> None:
         long_ja = shown[1]["options"][2]["description"]
         check("descriptions: the card is translated", shown[0]["options"][1] == {"label": "訳:Banana (Recommended)", "description": "訳:Sweet."},
               json.dumps(shown[0], ensure_ascii=False)[:200])
+        # Typed texts that start like an option (relay 0.9.1): the relay must not put the option there.
+        typed = ["訳:Red — 自分で書いた答え", "訳:Red — 訳:Like fire. でも暗い赤", "訳:Blue — 薄い青", "訳:Long — …"]
         # What Orca sends for the translated card: built with Orca's own rule.
         answers = {
             "訳:Which fruit?": option_answer("訳:Banana (Recommended)", "訳:Sweet."),
-            "訳:Which colors?": [option_answer("訳:Red", "訳:Like fire."), "訳:Blue", option_answer("訳:Long", long_ja), "赤 — 自分で書いた答え"],
+            "訳:Which colors?": [option_answer("訳:Red", "訳:Like fire."), "訳:Blue", option_answer("訳:Long", long_ja), "赤 — 自分で書いた答え", *typed],
         }
         answer = {"type": "control_response", "response": {"subtype": "success", "request_id": "req_d", "response": {
             "behavior": "allow", "toolUseID": "toolu_d", "updatedInput": {"questions": shown, "answers": answers}}}}
@@ -774,7 +777,7 @@ def test_question_descriptions() -> None:
         got = json.loads(json.loads(p.stdout.readline())["line"])["response"]["response"]["updatedInput"]
         want = {
             "Which fruit?": "Banana (Recommended) — Sweet.",
-            "Which colors?": ["Red — Like fire.", "Blue", option_answer("Long", long_text), "赤 — 自分で書いた答え"],
+            "Which colors?": ["Red — Like fire.", "Blue", option_answer("Long", long_text), "赤 — 自分で書いた答え", *typed],
         }
         check("descriptions: `label — description` goes back in English, a label without a description alone, typed text kept",
               got["answers"] == want, json.dumps(got["answers"], ensure_ascii=False)[:300])
@@ -784,6 +787,142 @@ def test_question_descriptions() -> None:
         p.stdin.close()
         p.wait(timeout=30)
     core.close()
+
+
+def test_question_first() -> None:
+    """The request of a card can come before its tool call and names no session: the relay sends the
+    session of the chat, so the core counts the card as a question (relay 0.9.1)."""
+    core = FakeCore()
+    questions = [{"question": "Which fruit?", "header": "Fruit", "multiSelect": False, "options": [{"label": "Apple"}, {"label": "Pear"}]}]
+    start = {"type": "system", "subtype": "init", "session_id": "s7"}
+    call = {"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_q", "name": "AskUserQuestion", "input": {"questions": questions}}]},
+            "parent_tool_use_id": None, "session_id": "s7"}
+    request = {"type": "control_request", "request_id": "req_1", "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+               "input": {"questions": questions}, "tool_use_id": "toolu_q", "requires_user_interaction": True}}
+    for name, lines in (("request first", [start, request, call]), ("tool call first", [start, call, request])):
+        with tempfile.TemporaryDirectory() as d:
+            tmp = Path(d)
+            exe = setup(tmp, core=core.addr)
+            core.requests.clear()
+            p = subprocess.run([str(exe), *CHAT], input=b'{"type":"user"}\n', capture_output=True, timeout=60, env=custom_lines(tmp, lines))
+            out = p.stdout.split(b"\n")[:-1]
+            check(f"question: one translation with the session of the chat ({name})", [r.get("session") for r in core.requests] == ["s7"], str(core.requests)[:200])
+            check(f"question: both lines show the translated card ({name})", all("訳:Which fruit?".encode() in line for line in out[3:5]), repr(out[3:5])[:200])
+    core.close()
+
+
+def test_input_words() -> None:
+    """Words of an interrupt inside another message are not an interrupt (relay 0.9.1)."""
+    core = FakeCore()
+    inside = {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": '"type":"control_request","request":{"subtype":"interrupt"}'}]},
+              "note": {"type": "control_request", "subtype": "interrupt", "request": {"subtype": "interrupt"}}}
+    answer = {"type": "control_response", "response": {"subtype": "success", "request_id": "r", "response": {"behavior": "allow", "updatedInput": {"subtype": "interrupt"}}}}
+    for name, line in (("user message", inside), ("control response", answer)):
+        with tempfile.TemporaryDirectory() as d:
+            exe = setup(Path(d), core=core.addr)
+            core.requests.clear()
+            # The first line ends its turn; the reply to the second one must be translated too.
+            _, out = run(exe, CHAT, b'{"type":"user"}\n' + compact(line).encode() + b"\n")
+            check(f"input: the words of an interrupt inside a {name} stop no translation", len(core.requests) == 2 and "訳:".encode() in out[-1 - len(LINES) + 1 + MAIN_TEXT_INDEX],
+                  str(len(core.requests)))
+    core.close()
+
+
+def gone(pid: int, seconds: float) -> bool:
+    until = time.time() + seconds
+    while alive(pid) and time.time() < until:
+        time.sleep(0.1)
+    return not alive(pid)
+
+
+def test_helpers() -> None:
+    """What claude started (for example MCP servers) ends with the relay (macOS: relay 0.9.1)."""
+    core = FakeCore()
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=core.addr)
+        pid_file, helper_file = tmp / "fake.pid", tmp / "helper.pid"
+        env = dict(os.environ, FAKE_CLAUDE_PID_FILE=str(pid_file), FAKE_CLAUDE_HELPER_FILE=str(helper_file))
+
+        def start(**options) -> tuple[subprocess.Popen, int, int]:
+            p = subprocess.Popen([str(exe), *CHAT, "--linger"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, env=env, **options)
+            assert p.stdout
+            p.stdout.readline()
+            return p, int(pid_file.read_text()), int(helper_file.read_text())
+
+        # Orca starts the relay without a terminal, in its own session.
+        alone = {} if WINDOWS else {"start_new_session": True}
+        p, claude, helper = start(**alone)
+        check("helpers: claude and its helper run", alive(claude) and alive(helper))
+        p.kill()
+        p.wait(timeout=10)
+        check("helpers: both end with a killed relay", gone(claude, 3) and gone(helper, 8), f"claude {alive(claude)} helper {alive(helper)}")
+
+        p, claude, helper = start(**alone)
+        assert p.stdin and p.stdout
+        p.stdout.close()  # Orca reads no more
+        p.stdin.write(b'{"type":"user"}\n')
+        p.stdin.flush()
+        p.wait(timeout=10)
+        check("helpers: both end when nobody reads the output", gone(claude, 3) and gone(helper, 8), f"claude {alive(claude)} helper {alive(helper)}")
+
+        if not WINDOWS:
+            import fcntl
+            import pty
+            import termios
+            master, slave = pty.openpty()
+            p, claude, helper = start(start_new_session=True, preexec_fn=lambda: fcntl.ioctl(slave, termios.TIOCSCTTY, 0))
+            check("helpers: in a terminal claude stays in the group of the relay", os.getpgid(claude) == os.getpgid(p.pid) == p.pid)
+            p.kill()
+            p.wait(timeout=10)
+            check("helpers: in a terminal claude ends with a killed relay", gone(claude, 3))
+            if alive(helper):
+                os.kill(helper, signal.SIGKILL)
+            os.close(slave)
+            os.close(master)
+    core.close()
+
+
+CORE_START = """
+import subprocess, sys
+# Like a program that passes on every handle that it may pass on.
+flags = {"creationflags": 0x00000008 | 0x00000200} if sys.platform == "win32" else {"start_new_session": True}
+subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]], close_fds=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
+"""
+CORE = """
+import http.server, os, sys, threading
+class H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        data = b'{"ok":true,"name":"solomons-ring-core"}'
+        self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+    def do_POST(self): self.send_error(404)
+threading.Timer(20, lambda: os._exit(0)).start()
+http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+"""
+
+
+def test_core_start() -> None:
+    """A core that the relay starts outlives the chat and must not hold the chat's pipes (relay
+    0.9.1: on Windows the pipes are made private before the core starts, not after)."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
+        tmp = Path(d)
+        exe = setup(tmp, core=f"127.0.0.1:{port}")
+        (tmp / "start.py").write_text(CORE_START, encoding="utf-8")
+        (tmp / "core.py").write_text(CORE, encoding="utf-8")
+        with (tmp / CFG).open("a", encoding="utf-8") as f:
+            f.writelines(f"core_start = {a}\n" for a in (sys.executable, tmp / "start.py", tmp / "core.py", port))
+        t0 = time.perf_counter()
+        # Returns when the relay has ended and nobody holds its output any more.
+        p = subprocess.run([str(exe), *CHAT], input=b"{}\n", capture_output=True, timeout=60)
+        took = time.perf_counter() - t0
+        with socket.socket() as s:
+            runs = s.connect_ex(("127.0.0.1", port)) == 0
+        check("core start: the core runs after the chat", p.returncode == 7 and runs, f"{p.returncode} {runs}")
+        check("core start: the core does not hold the pipes of the chat", took < 12, f"{took:.1f}s")
 
 
 def summary_of(out: list[bytes]) -> str:
@@ -845,7 +984,8 @@ if __name__ == "__main__":
     if not BUILT.exists():
         sys.exit("not built: run cargo build --release first")
     TESTS = (test_translate, test_fold_off_and_status, test_core_down, test_core_not_ready, test_failsafe_and_search, test_reports, test_settings_in_args,
-                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_reload, test_chain, test_log_rotation, test_question, test_question_descriptions, test_language)
+                 test_direct, test_interrupt_releases, test_deadline, test_kill_and_end, test_prefetch, test_reload, test_chain, test_log_rotation, test_question, test_question_descriptions, test_language,
+                 test_question_first, test_input_words, test_helpers, test_core_start)
     # Names (without `test_`) as arguments run only those tests.
     for test in TESTS:
         if len(sys.argv) < 2 or test.__name__.removeprefix("test_") in sys.argv[1:]:

@@ -165,7 +165,17 @@ impl Tie {
     pub fn release(self) {}
 }
 
-pub fn tie_to_relay(child: &Child) -> Option<Tie> {
+/// Nothing to do: the job object holds everything that `claude` starts.
+pub fn own_group(_command: &mut Command) -> bool {
+    false
+}
+
+/// Ends `claude` at once. What it started ends with the relay, by the job object.
+pub fn end_claude(child: &mut Child, _group: bool) {
+    let _ = child.kill();
+}
+
+pub fn tie_to_relay(child: &Child, _group: bool) -> Option<Tie> {
     tie(child.as_raw_handle() as Handle).then_some(Tie)
 }
 

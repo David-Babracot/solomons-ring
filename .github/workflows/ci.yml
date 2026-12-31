@@ -51,6 +51,9 @@ jobs:
       - name: Tests of the relay
         run: python -X utf8 relay/tests/test_relay.py
 
+      - name: Unit tests of the relay
+        run: cargo test --release --locked --manifest-path relay/Cargo.toml
+
       - name: The committed relays come from this repository's relay-build workflow
         if: ${{ !github.event.repository.private }}
         shell: bash
