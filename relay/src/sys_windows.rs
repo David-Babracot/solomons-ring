@@ -162,7 +162,7 @@ unsafe extern "system" fn ignore_ctrl(_kind: u32) -> i32 {
 pub struct Tie;
 
 impl Tie {
-    pub fn release(self) {}
+    pub fn release(self, _group: Option<u32>) {}
 }
 
 /// Nothing to do: the job object holds everything that `claude` starts.

@@ -42,8 +42,8 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -543,16 +543,16 @@ struct Reporter {
 }
 
 impl Reporter {
-    fn send(&self, body: Value) {
-        match http(&self.core, "POST", "/relay/report", body.to_string().as_bytes(), Duration::from_secs(2)) {
+    fn send(&self, core: &str, path: &str, body: Value) {
+        match http(core, "POST", path, body.to_string().as_bytes(), Duration::from_secs(2)) {
             Ok((200, _)) => {}
-            Ok((code, _)) => self.log.note(&format!("report: core answered {code}")),
-            Err(e) => self.log.note(&format!("report: {e}")),
+            Ok((code, _)) => self.log.note(&format!("{path}: core answered {code}")),
+            Err(e) => self.log.note(&format!("{path}: {e}")),
         }
     }
 
     fn chat(self: &Arc<Self>) {
-        self.send_later(serde_json::json!({ "event": "chat", "version": VERSION, "claude": self.claude, "path": self.relay }));
+        self.send_later("/relay/report", serde_json::json!({ "event": "chat", "version": VERSION, "claude": self.claude, "path": self.relay }));
     }
 
     /// The first problem of a chat goes to the core, in a thread: the output never waits for it
@@ -560,16 +560,30 @@ impl Reporter {
     fn problem(self: &Arc<Self>, kind: &str) {
         self.log.note(&format!("stream problem: {kind}"));
         if !self.problem_sent.swap(true, Ordering::SeqCst) {
-            self.send_later(serde_json::json!({ "event": "problem", "version": VERSION, "kind": kind }));
+            self.send_later("/relay/report", serde_json::json!({ "event": "problem", "version": VERSION, "kind": kind }));
         }
     }
 
     /// Sends in a thread; `finish` waits for it at the end of the chat (a short chat must not end
     /// before its report is sent; each report waits at most 2 s).
-    fn send_later(self: &Arc<Self>, body: Value) {
+    fn send_later(self: &Arc<Self>, path: &'static str, body: Value) {
+        self.send_to(self.core.clone(), path, body);
+    }
+
+    fn send_to(self: &Arc<Self>, core: String, path: &'static str, body: Value) {
         let me = Arc::clone(self);
-        let handle = thread::spawn(move || me.send(body));
-        self.pending.lock().unwrap().push(handle);
+        let handle = thread::spawn(move || me.send(&core, path, body));
+        let mut pending = self.pending.lock().unwrap();
+        pending.retain(|h| !h.is_finished());
+        pending.push(handle);
+    }
+
+    /// Claude calls the document tool: the core serves a caller without a token only for documents
+    /// that it knows (relay 0.10.0, core 0.21.0). Orca cannot give the tool a token.
+    fn documents(self: &Arc<Self>, core: &str, line: &[u8]) {
+        for path in document_paths(line) {
+            self.send_to(core.to_owned(), "/documents/expect", serde_json::json!({ "path": path }));
+        }
     }
 
     fn finish(&self) {
@@ -961,9 +975,7 @@ fn is_option_answer(text: &str, o: &OptionMap) -> bool {
     let Some(rest) = text.strip_prefix(o.label_ja.as_str()).and_then(|rest| rest.strip_prefix(DESCRIPTION_SEPARATOR)) else {
         return false;
     };
-    // The place of the cut is Orca's own matter: any beginning of the description counts.
-    let cut = rest.strip_suffix('…').is_some_and(|start| !start.is_empty() && detail.starts_with(start));
-    !detail.is_empty() && (rest == detail || cut)
+    !detail.is_empty() && (rest == detail || text == option_answer(&o.label_ja, Some(detail)))
 }
 
 struct AskEntry {
@@ -1190,6 +1202,41 @@ fn run_direct(claude: &Path, prefix: &[OsString], args: &[OsString], chain: &str
     }
 }
 
+/// Whether the relay waits for the output of `claude`, and how many lines it has read.
+#[derive(Default)]
+struct Reading {
+    waits: AtomicBool,
+    lines: AtomicU64,
+}
+
+/// The output of `claude` ends only when nobody holds it any more, also a helper that `claude`
+/// started. When `claude` itself has ended and nothing more comes, the relay ends too, and the
+/// helpers end with it (relay 0.10.0). A message that still waits for its translation is not cut.
+fn end_with_claude(child: &Arc<Mutex<Child>>, tie: &Arc<Mutex<Option<sys::Tie>>>, reading: &Arc<Reading>, group: Option<u32>, reporter: &Arc<Reporter>, log: &Log) {
+    let (child, tie, reading, reporter, log) = (Arc::clone(child), Arc::clone(tie), Arc::clone(reading), Arc::clone(reporter), log.clone());
+    thread::spawn(move || {
+        let mut quiet = 0;
+        let mut last = u64::MAX;
+        loop {
+            thread::sleep(Duration::from_secs(1));
+            let ended = child.lock().unwrap().try_wait();
+            let Ok(Some(status)) = ended else { continue };
+            let lines = reading.lines.load(Ordering::SeqCst);
+            quiet = if reading.waits.load(Ordering::SeqCst) && lines == last { quiet + 1 } else { 0 };
+            last = lines;
+            if quiet < 2 {
+                continue;
+            }
+            log.note("claude has ended, and a program that it started still holds the output: the relay ends");
+            if let Some(tie) = tie.lock().unwrap().take() {
+                tie.release(group);
+            }
+            reporter.finish();
+            std::process::exit(status.code().unwrap_or(1));
+        }
+    });
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut cfg: Config, cfg_path: &Path, before: u32, chain: &str, log: &Log) -> i32 {
     // Before anything starts: `core_available` below may start the core, which outlives the chat
@@ -1327,6 +1374,11 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
 
     // Output: one JSON message per line, in the original order.
     let mut reader = BufReader::with_capacity(1 << 16, child.stdout.take().expect("piped stdout"));
+    let pid = child.id();
+    let child = Arc::new(Mutex::new(child));
+    let tie = Arc::new(Mutex::new(tie));
+    let reading = Arc::new(Reading::default());
+    end_with_claude(&child, &tie, &reading, group.then_some(pid), &reporter, log);
     let mut out = io::stdout().lock();
     let mut line: Vec<u8> = Vec::new();
     let mut out_broken = false;
@@ -1340,7 +1392,11 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
     let mut checks_left = if active { 200u32 } else { 0 };
     loop {
         line.clear();
-        match reader.read_until(b'\n', &mut line) {
+        reading.waits.store(true, Ordering::SeqCst);
+        let read = reader.read_until(b'\n', &mut line);
+        reading.waits.store(false, Ordering::SeqCst);
+        reading.lines.fetch_add(1, Ordering::SeqCst);
+        match read {
             Ok(0) => break,
             Ok(_) => {}
             Err(error) => {
@@ -1367,6 +1423,14 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
             && cfg.refresh(cfg_path)
         {
             log.note(&format!("settings reloaded: plain={} fold={} deadline_ms={}", cfg.plain, cfg.fold, cfg.deadline_ms));
+        }
+        // In every chat, also a paused one: the document tool works there too. The core's address and
+        // the token file may have changed since the start.
+        if chat && before == 0 && kind == Some(b"assistant".as_slice()) && contains(&line, DOCUMENT_TOOL) {
+            if !active {
+                cfg.refresh(cfg_path);
+            }
+            reporter.documents(&cfg.core, &line);
         }
         if active && kind == Some(b"stream_event".as_slice()) {
             if let Some(tx) = &prefetcher
@@ -1404,14 +1468,14 @@ fn run_filter(launch: &Launch, prefix: &[OsString], mut args: Vec<OsString>, mut
     drop(reader);
     if out_broken {
         // Nobody reads the output any more, so the session is over.
-        sys::end_claude(&mut child, group);
+        sys::end_claude(&mut child.lock().unwrap(), group);
     }
-    let code = match child.wait() {
+    let code = match child.lock().unwrap().wait() {
         Ok(status) => status.code().unwrap_or(1),
         Err(_) => 1,
     };
-    if let Some(tie) = tie {
-        tie.release();
+    if let Some(tie) = tie.lock().unwrap().take() {
+        tie.release(group.then_some(pid));
     }
     log.note(&format!("claude exited with code {code}"));
     reporter.finish();
@@ -1492,6 +1556,36 @@ fn core_is_ready(cfg: &Config, core_ready: &AtomicBool, log: &Log) -> bool {
         core_ready.store(true, Ordering::SeqCst);
     }
     true
+}
+
+/// The end of the tool's name: Claude Code puts the name of the MCP server in front.
+const DOCUMENT_TOOL: &[u8] = b"__translate_document\"";
+
+/// The tool of this plugin's MCP server. Orca adds a number or a short hash to a server name that
+/// exists already: `solomons-ring-2`, `solomons-ring_b39cb11d`.
+fn is_document_tool(name: &str) -> bool {
+    name.strip_prefix("mcp__solomons-ring")
+        .and_then(|rest| rest.strip_suffix("__translate_document"))
+        .is_some_and(|more| more.is_empty() || (more.starts_with(['-', '_']) && more.chars().all(|c| c.is_ascii_hexdigit() || c == '-' || c == '_')))
+}
+
+/// The absolute paths of the documents that this message (also one of a subagent) asks to translate.
+fn document_paths(line: &[u8]) -> Vec<String> {
+    let Ok(value) = serde_json::from_slice::<Value>(trim_eol(line)) else { return Vec::new() };
+    let Some(content) = value.get("message").and_then(|m| m.get("content")).and_then(Value::as_array) else { return Vec::new() };
+    let call = |b: &&Value| {
+        b.get("type").and_then(Value::as_str) == Some("tool_use") && b.get("name").and_then(Value::as_str).is_some_and(is_document_tool)
+    };
+    content
+        .iter()
+        .filter(call)
+        .filter_map(|b| {
+            let input = b.get("input")?;
+            let path = Path::new(input.get("path")?.as_str()?.trim());
+            let full = if path.is_absolute() { path.to_path_buf() } else { Path::new(input.get("cwd")?.as_str()?).join(path) };
+            full.is_absolute().then(|| full.to_string_lossy().into_owned())
+        })
+        .collect()
 }
 
 /// The AskUserQuestion calls in an assistant message: (block position, tool use id).
@@ -1702,4 +1796,19 @@ fn main() {
         run_direct(&launch.program, &prefix, &args, &chain, &log)
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_document_tool_by_every_name_that_orca_gives_it() {
+        for name in ["mcp__solomons-ring__translate_document", "mcp__solomons-ring-2__translate_document", "mcp__solomons-ring_b39cb11d__translate_document"] {
+            assert!(is_document_tool(name), "{name}");
+        }
+        for name in ["mcp__other__translate_document", "mcp__solomons-rings__translate_document", "mcp__solomons-ring__other", "translate_document"] {
+            assert!(!is_document_tool(name), "{name}");
+        }
+    }
 }

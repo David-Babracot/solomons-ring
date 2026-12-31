@@ -113,6 +113,74 @@ test('manager: failures are reported, never hidden', async () => {
   assert.equal(stubborn.w.spawns, 0);
 });
 
+test('manager: a core on the earlier port is stopped before the start; when it stays, nothing starts', async () => {
+  const { w, m } = world(undefined);
+  const steps: string[] = [];
+  const deps = (m as unknown as { deps: ManagerDeps }).deps;
+  deps.stopElsewhere = async () => (steps.push(`stop, ${w.spawns} started`), undefined);
+  assert.equal((await m.restart()).kind, 'ready');
+  assert.deepEqual(steps, ['stop, 0 started']);
+  // Our core answers: nothing to look for.
+  await m.ensure();
+  assert.equal(steps.length, 1);
+  w.core = undefined;
+  deps.stopElsewhere = async () => 'the core on the earlier port 1 does not stop';
+  const s = await m.ensure();
+  assert.match((s as { reason: string }).reason, /earlier port 1 does not stop/);
+  assert.equal(w.spawns, 1);
+});
+
+test('manager: a core that hangs at its start is ended; one that ends at once is reported with the holder', async () => {
+  for (const hangs of [true, false]) {
+    const { m } = world(undefined, { spawnAnswers: false });
+    const deps = (m as unknown as { deps: ManagerDeps }).deps;
+    let [kills, sleeps] = [0, 0];
+    deps.sleep = async () => void sleeps++;
+    deps.spawnCore = () => ({ ended: () => !hangs, kill: () => void kills++ });
+    deps.holder = () => 'another core (process 7) holds the data folder';
+    const s = (await m.ensure()) as { reason: string };
+    assert.deepEqual([s.reason, kills, sleeps], hangs ? ['the core did not answer within 20 s; see core.log', 1, 80] : ['another core (process 7) holds the data folder', 0, 8]);
+  }
+});
+
+test('manager: when no core starts with the new settings, the old ones stay in use, with a note', async () => {
+  const { w, m } = world(core('1.0.0'));
+  const deps = (m as unknown as { deps: ManagerDeps }).deps;
+  const { spawnCore } = deps;
+  let port = 'old';
+  deps.spawnCore = () => {
+    if (port === 'new') throw new Error('the port is not allowed');
+    return spawnCore();
+  };
+  const change = () => ((port = 'new'), () => void (port = 'old'));
+  const s = await m.restart(change);
+  assert.deepEqual([s.kind, port, w.spawns], ['ready', 'old', 1]);
+  assert.match((s as { note: string }).note, /old ones stay in use: the port is not allowed/);
+  // The regular check keeps the note; a restart that works ends it.
+  m.refresh(core('1.0.0'));
+  assert.match((m.state as { note: string }).note, /old ones stay in use/);
+  assert.equal('note' in (await m.restart()), false);
+  // The same settings: nothing to go back to.
+  deps.spawnCore = () => {
+    throw new Error('no program');
+  };
+  assert.deepEqual(await m.restart(() => undefined), { kind: 'failed', reason: 'no program' });
+});
+
+test('manager: new settings count only after a start that still runs', async () => {
+  const { w, m } = world(undefined);
+  const deps = (m as unknown as { deps: ManagerDeps }).deps;
+  const steps: string[] = [];
+  const { spawnCore, sleep } = deps;
+  deps.spawnCore = () => (steps.push('start'), spawnCore());
+  deps.sleep = async (ms) => (steps.push('wait'), sleep(ms));
+  const first = m.ensure();
+  const again = m.restart(() => void steps.push('change'));
+  await Promise.all([first, again]);
+  assert.deepEqual(steps, ['start', 'wait', 'change', 'start', 'wait']);
+  assert.equal(w.spawns, 2);
+});
+
 test('manager: two calls at the same time run once', async () => {
   const { w, m } = world(undefined);
   const [a, b] = await Promise.all([m.ensure(), m.ensure()]);

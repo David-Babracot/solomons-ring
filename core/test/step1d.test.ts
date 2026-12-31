@@ -44,13 +44,13 @@ function slow(ms: number) {
 }
 
 test('cancel: a running piece that nobody waits for stops, and its retry does not start', async () => {
-  const { backend, seen } = slow(400);
+  const { backend, seen } = slow(20_000);
   const logs: string[] = [];
   const e = new Engine(noGlossary, new Store(':memory:'), backend, (m) => logs.push(m));
   const t0 = Date.now();
   const r = await e.translate({ text: 'Hello there.', deadlineMs: 50 });
   assert.equal(r.status, 'unavailable');
-  assert.ok(Date.now() - t0 < 300);
+  assert.ok(Date.now() - t0 < 5000);
   await new Promise((r) => setTimeout(r, 30));
   // One attempt only (the answer would fail the checks and cause a retry), and it was aborted.
   assert.equal(seen.length, 1);

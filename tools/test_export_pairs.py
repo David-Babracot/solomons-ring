@@ -251,25 +251,49 @@ class Export(unittest.TestCase):
     def test_an_error_leaves_no_partial_file(self):
         self.fill()
         for error in (OSError('disk full'), KeyboardInterrupt()):
-            with mock.patch.object(ep.os, 'rename', side_effect=error):
+            with mock.patch.object(ep, 'publish', side_effect=error):
                 code, _ = self.run_it()
             self.assertNotEqual(code, 0)
             self.assertEqual(list(self.out.iterdir()), [])
 
     def test_a_file_that_appears_is_not_overwritten(self):
         self.fill()
-        real = os.rename
+        # The file appears just before the last step; the system itself must refuse it.
+        step = 'rename' if os.name == 'nt' else 'link'
+        real = getattr(os, step)
 
         def late(a, b):
             Path(b).write_text('keep', encoding='utf-8')
-            if os.name != 'nt':
-                raise FileExistsError(b)
             real(a, b)
 
-        with mock.patch.object(ep.os, 'rename', side_effect=late):
+        with mock.patch.object(ep.os, step, side_effect=late):
             code, text = self.run_it()
         self.assertEqual(code, 2)
         self.assertEqual([(p.name, p.read_text(encoding='utf-8')) for p in self.out.iterdir()], [('pairs.jsonl', 'keep')])
+
+    @unittest.skipIf(os.name == 'nt', 'rename refuses an existing file there')
+    def test_a_file_system_without_links(self):
+        self.fill()
+        with mock.patch.object(ep.os, 'link', side_effect=OSError('not supported')):
+            code, _ = self.run_it()
+        self.assertEqual((code, [p.name for p in self.out.iterdir()]), (0, ['pairs.jsonl']))
+        target = self.out / 'pairs.jsonl'
+        lines = target.read_text(encoding='utf-8')
+        self.assertTrue(lines)
+        target.unlink()
+
+        with mock.patch.object(ep.os, 'link', side_effect=OSError('not supported')), mock.patch.object(ep.shutil, 'copyfileobj', side_effect=OSError('disk full')):
+            code, _ = self.run_it()
+        self.assertNotEqual(code, 0)
+        self.assertEqual(list(self.out.iterdir()), [])
+
+        def late(a, b):
+            Path(b).write_text('keep', encoding='utf-8')
+            raise OSError('not supported')
+
+        with mock.patch.object(ep.os, 'link', side_effect=late):
+            code, _ = self.run_it()
+        self.assertEqual((code, [(p.name, p.read_text(encoding='utf-8')) for p in self.out.iterdir()]), (2, [('pairs.jsonl', 'keep')]))
 
 
 if __name__ == '__main__':

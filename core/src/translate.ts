@@ -18,6 +18,8 @@ import { folderLabel, type PieceStatus, type RecentPiece, type RecentRecord, typ
 import { VERSION } from './version.ts';
 
 export interface TranslateRequest {
+  /** Ends the request early: `translate` then throws its reason (core 0.21.0). */
+  signal?: AbortSignal;
   text: string;
   cwd?: string;
   session?: string;
@@ -305,13 +307,23 @@ export class Engine {
     }
     this.pump();
 
+    let stop = () => {};
+    const stopped = new Promise<void>((r) => (stop = r));
+    if (req.signal?.aborted) stop();
+    else req.signal?.addEventListener('abort', stop, { once: true });
     const deadline = req.deadlineMs ?? 30_000;
     const done = new Map<Slot, string | undefined>();
     const settled = Promise.all([...results].map(([s, p]) => p.then((v) => void done.set(s, v))));
     let timer: NodeJS.Timeout | undefined;
     // The deadline counts from the arrival of the request.
-    await Promise.race([settled, new Promise((r) => (timer = setTimeout(r, Math.max(0, deadline - (Date.now() - t0)))))]);
+    await Promise.race([settled, stopped, new Promise((r) => (timer = setTimeout(r, Math.max(0, deadline - (Date.now() - t0)))))]);
     clearTimeout(timer);
+    req.signal?.removeEventListener('abort', stop);
+    if (req.signal?.aborted) {
+      // The caller is gone: its waiting pieces leave the queue, its running ones stop.
+      for (const job of own) this.release(job);
+      throw req.signal.reason;
+    }
     // A piece whose optional second try still runs has a good translation already.
     for (const [s, list] of tracked) {
       if (done.has(s) || !list.every((e) => e.r?.out !== undefined || e.job?.first !== undefined)) continue;

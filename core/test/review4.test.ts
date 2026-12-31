@@ -39,9 +39,9 @@ function config(body: unknown, env: Record<string, string> = {}): Config {
   return loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_SETTINGS: settingsFile(dir, body), ...env });
 }
 
-function call(port: number, path: string, body?: unknown, method = 'POST'): Promise<{ status: number; json: any }> {
+function call(port: number, path: string, body?: unknown, method = 'POST', token?: string): Promise<{ status: number; json: any }> {
   return new Promise((resolve, reject) => {
-    const req = request({ host: '127.0.0.1', port, method, path, headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json' } }, (res) => {
+    const req = request({ host: '127.0.0.1', port, method, path, headers: { host: `127.0.0.1:${port}`, 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) } }, (res) => {
       const chunks: Buffer[] = [];
       res.on('data', (c) => chunks.push(c));
       res.on('end', () => {
@@ -82,7 +82,7 @@ test('review4 mcp: force never overwrites a file that the tool did not write; ba
   writeFileSync(src, 'Hello.\n');
   writeFileSync(join(dir, 'a.ja.md'), 'こんにちは（手で書いた訳）\n');
   try {
-    const r = await call(core.port, '/mcp', toolCall(1, { path: src, force: true }));
+    const r = await call(core.port, '/mcp', toolCall(1, { path: src, force: true }), 'POST', core.token);
     assert.equal(r.json.result.isError, true);
     assert.match(r.json.result.content[0].text, /never overwrites it/);
     assert.equal(readFileSync(join(dir, 'a.ja.md'), 'utf8'), 'こんにちは（手で書いた訳）\n');
@@ -113,7 +113,7 @@ test('review4 readiness: no settings file, incomplete, not approved, a key over 
     assert.deepEqual([h.json.translate_ready, h.json.not_ready], [false, 'unconfigured']);
     const src = join(dir, 'b.md');
     writeFileSync(src, 'Hello.\n');
-    const r = await call(core.port, '/mcp', toolCall(1, { path: src }));
+    const r = await call(core.port, '/mcp', toolCall(1, { path: src }), 'POST', core.token);
     assert.match(r.json.result.content[0].text, /not set up yet/);
     assert.equal(existsSync(join(dir, 'b.ja.md')), false);
   } finally {

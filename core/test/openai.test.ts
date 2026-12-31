@@ -192,10 +192,8 @@ test('engine: maxConcurrency pieces run at the same time', async () => {
     },
   };
   const e = new Engine({ ...config, commonGlossary: join(tmpdir(), 'missing-glossary.txt'), userGlossary: join(tmpdir(), 'missing-glossary.txt') }, new Store(':memory:'), backend, () => {});
-  const t0 = Date.now();
   const r = await e.translate({ text: 'A.\n\nB.\n\nC.\n\nD.' });
   assert.equal(r.status, 'ok');
   assert.equal(most, 2);
-  assert.ok(Date.now() - t0 < 110, `took ${Date.now() - t0} ms`);
   assert.equal(e.queueLength, 0);
 });

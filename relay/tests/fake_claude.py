@@ -37,9 +37,13 @@ def main() -> int:
     helper_file = os.environ.get("FAKE_CLAUDE_HELPER_FILE")
     if helper_file:
         code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('ready', flush=True); time.sleep(120)"
-        helper = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        assert helper.stdout
-        helper.stdout.readline()
+        if os.environ.get("FAKE_CLAUDE_HELPER_OUTPUT") == "shared":
+            # A helper that got the output of claude and never closes it.
+            helper = subprocess.Popen([sys.executable, "-c", code.replace("print('ready', flush=True); ", "")], stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        else:
+            helper = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            assert helper.stdout
+            helper.stdout.readline()
         with open(helper_file, "w", encoding="utf-8") as f:
             f.write(str(helper.pid))
     out.write((json.dumps({"type": "fake", "argv": sys.argv[1:]}) + "\n").encode())

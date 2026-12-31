@@ -18,10 +18,12 @@ import type { OrcaWorkerApi } from 'orca/worker';
 import { loadConfig, originOf, TOKEN_FILE } from '../core/src/config.ts';
 import { knownLanguages } from '../core/src/languages/index.ts';
 import { VERSION } from '../core/src/version.ts';
+import { holderOf, portOfRelaySettings, stopCoresElsewhere } from './core-elsewhere.ts';
 import { CoreManager, statusOf, type Health } from './core-manager.ts';
 import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, type Strings } from './i18n.ts';
-import type { CheckGroupsAnswer, CheckStatus, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
-import { installRelay, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
+import type { CheckGroupsAnswer, CheckStatus, DocumentProblem, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
+import { documentState, folderOfLaunch, localFolders, problemOf } from './documents.ts';
+import { installRelay, writeInstruction, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
 import { tokenState } from './panel/token-view.ts';
 import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
@@ -35,6 +37,7 @@ import { withWindowsDefaults } from './windows-env.ts';
 
 const SERVER = fileURLToPath(new URL('../core/src/server.ts', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
+const SOURCE_INSTRUCTION = join(PLUGIN_ROOT, 'relay', 'instruction.md');
 /**
  * The relay that this plugin carries for this system: a release has the one built by GitHub
  * Actions in `relay/dist/`; a development folder may have one built on this PC in the ignored
@@ -80,6 +83,11 @@ function pluginVersion(): string {
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let cfg = loadConfig(process.env);
   const base = () => `http://127.0.0.1:${cfg.port}`;
+  const binDir = join(cfg.dataDir, 'bin');
+  /** Earlier ports: the one of the last worker, and those that this worker read before. */
+  const portsBefore = new Set<number>();
+  const lastPort = portOfRelaySettings(join(binDir, RELAY_CFG));
+  if (lastPort) portsBefore.add(lastPort);
   const PLUGIN_VERSION = pluginVersion();
   let apiKey: string | null = null;
   let apiKeyOrigin: string | null = null;
@@ -146,6 +154,18 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  /** Reports counts to the core; a core that restarts just now gets them a little later. */
+  const reportLater = async (path: string, body: unknown): Promise<void> => {
+    for (let i = 0; i < 10; i++) {
+      // 400: the core understood it and does not want it. A core that is just replaced answers
+      // nothing, knows another token (401) or does not know the request yet (404).
+      const { status } = await request(path, body);
+      if (status === 200 || status === 400) return;
+      await new Promise((r) => setTimeout(r, 2000));
+    }
+    orca.log(`${path}: the core does not answer, a report is lost`);
+  };
+
   const manager = new CoreManager({
     version: VERSION,
     ownerPid: process.pid,
@@ -158,6 +178,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         // Orca's own executable runs the core as Node (verified in step 0): users need no Node.
         ELECTRON_RUN_AS_NODE: '1',
         SOLOMONS_RING_OWNER_PID: String(process.pid),
+        // The port that this worker uses, also after a return to the old one.
+        SOLOMONS_RING_PORT: String(cfg.port),
       };
       const key = keyForCore();
       if (key && cfg.backend.type === 'openai-compatible') env[cfg.backend.apiKeyEnv] = key;
@@ -170,15 +192,33 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         windowsHide: true,
         stdio: 'ignore',
       });
-      child.on('error', (e) => orca.log(`cannot start the core: ${e.message}`));
+      let ended = false;
+      child.on('error', (e) => {
+        ended = true;
+        orca.log(`cannot start the core: ${e.message}`);
+      });
+      child.on('exit', () => (ended = true));
       child.unref();
+      return {
+        ended: () => ended,
+        kill: () => {
+          if (ended) return;
+          orca.log(`the core (pid ${child.pid}) does not answer after its start: ended`);
+          try {
+            child.kill('SIGKILL');
+          } catch {
+            // It ended just now.
+          }
+        },
+      };
     },
+    holder: () => holderOf(cfg.dataDir),
+    stopElsewhere: () => stopCoresElsewhere({ dataDir: cfg.dataDir, port: cfg.port, before: portsBefore, log: (msg) => orca.log(msg) }),
     sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
     log: (msg) => orca.log(msg),
   });
 
   // The relay at its stable path, for Orca's Command setting (step 4). The relay is for Windows and macOS.
-  const binDir = join(cfg.dataDir, 'bin');
   const relayPath = join(binDir, RELAY_EXE);
   let relayInstall: RelayInstall = { status: 'no-source', path: relayPath };
   let relayCopyVersion: string | null = null;
@@ -191,9 +231,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       orca.log(`relay settings: ${(e as Error).message}`);
     }
   };
+  /** What the instruction for Claude depends on. */
+  const instructionOptions = () => ({ autoDocuments: readPluginState(cfg.dataDir).autoDocuments, language: cfg.language });
   const setupRelay = async () => {
     if (!RELAY_SUPPORTED) return;
-    relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: join(PLUGIN_ROOT, 'relay', 'instruction.md'), binDir });
+    relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
     if (relayInstall.status === 'installed') orca.log(`relay copied to ${relayInstall.path}`);
     else if (relayInstall.status !== 'current') orca.log(`relay: ${relayInstall.status}${relayInstall.detail ? `: ${relayInstall.detail}` : ''}`);
     writeRelaySettings();
@@ -214,6 +256,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   if (RELAY_SUPPORTED) {
     claudeFound().catch(() => {});
     orca.hooks.on('agent.launch.before', (event, next) => {
+      // The document tool serves the folders where agents work. Never waits: the hook has 2 s.
+      const folder = folderOfLaunch(event.workspaceId);
+      if (folder) void reportLater('/documents/folder', { folder });
       if (event.agent !== 'claude') return next();
       if (Date.now() - claudeSeen.at > CHECK_MS) claudeFound().catch(() => {});
       const replacement = replacementFor(claudeSeen.value, process.env.PATH);
@@ -237,7 +282,22 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  // The workspaces of Orca are folders of work too: a chat of another agent goes neither through the
+  // relay nor through the launch hook. Needs the capability `workspace:read`; without it, nothing.
+  let workspacesAt = 0;
+  const reportWorkspaces = async () => {
+    if (Date.now() - workspacesAt < 5 * 60_000) return;
+    workspacesAt = Date.now();
+    try {
+      const folders = localFolders(await orca.host.call('workspace.list', {}));
+      if (folders.length) void reportLater('/documents/folder', { folders });
+    } catch (e) {
+      if ((e as { code?: string }).code === 'capability_denied') workspacesAt = Infinity;
+    }
+  };
+
   const check = async () => {
+    void reportWorkspaces();
     const h = await health();
     // Our core, owned by us: only refresh the status. Anything else: ensure() decides.
     if (h?.name === 'solomons-ring-core' && h.version === VERSION && h.owner_pid === process.pid) {
@@ -248,8 +308,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await show();
   };
 
-  const restartCore = async () => {
-    const s = await manager.restart();
+  const restartCore = async (change?: () => (() => void) | void) => {
+    const s = await manager.restart(change);
     await show();
     return s;
   };
@@ -260,9 +320,23 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     // new one starts before the restart has ended.
     checks.maintain(async () => {
       await readKey();
-      cfg = loadConfig(process.env);
-      writeRelaySettings();
-      return restartCore();
+      return restartCore(() => {
+        const old = cfg;
+        const use = (next: typeof cfg) => {
+          portsBefore.add(cfg.port);
+          cfg = next;
+          writeRelaySettings();
+          try {
+            if (RELAY_SUPPORTED) writeInstruction({ sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
+          } catch (e) {
+            orca.log(`instruction: ${(e as Error).message}`);
+          }
+        };
+        use(loadConfig(process.env));
+        // Only the port decides whether a core can start: with every other setting it starts and
+        // names its problems, and it reads the settings file itself.
+        return cfg.port === old.port ? undefined : () => use({ ...cfg, port: old.port });
+      });
     });
 
   // ---------------------------------------------------------------------------------------------
@@ -291,7 +365,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const state = manager.state;
     return {
       versions: { plugin: PLUGIN_VERSION, core: h?.version ?? VERSION, relay: relayCopyVersion },
-      core: state.kind === 'ready' ? { kind: 'ready', version: h?.version ?? state.health.version } : state.kind === 'failed' ? { kind: 'failed', reason: state.reason } : { kind: 'starting' },
+      core: state.kind === 'ready' ? { kind: 'ready', version: h?.version ?? state.health.version, ...(state.note ? { note: state.note } : {}) } : state.kind === 'failed' ? { kind: 'failed', reason: state.reason } : { kind: 'starting' },
       backend: b
         ? {
             type: b.type ?? '?',
@@ -325,7 +399,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         isCopy: seen?.path ? sameFile(seen.path, relayPath) : null,
         problem: seen?.problem ?? null,
       },
-      switches: (({ paused, fold }) => ({ paused, fold }))(readPluginState(cfg.dataDir)),
+      switches: (({ paused, fold, autoDocuments }) => ({ paused, fold, autoDocuments }))(readPluginState(cfg.dataDir)),
+      documents: h?.name === 'solomons-ring-core' ? documentState((await getCore('/documents', 2000)).json, cfg.port) : null,
       tokens: tokenState(h),
       check: { ...checks.brief(), askedAt: checkAskedAt },
     };
@@ -445,9 +520,19 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }),
   );
 
-  const setSwitch = async (change: { paused?: boolean; fold?: boolean }) => {
+  const setSwitch = async (change: { paused?: boolean; fold?: boolean; autoDocuments?: boolean }) => {
     const ps = readPluginState(cfg.dataDir);
-    writePluginState(cfg.dataDir, { ...ps, ...change });
+    // First the instruction: when it cannot be written, the switch stays and the panel shows why.
+    if (change.autoDocuments !== undefined && RELAY_SUPPORTED) {
+      writeInstruction({ sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions(), autoDocuments: change.autoDocuments });
+    }
+    try {
+      writePluginState(cfg.dataDir, { ...ps, ...change });
+    } catch (e) {
+      // Both files say the same: the instruction goes back to what the switch still shows.
+      if (change.autoDocuments !== undefined && RELAY_SUPPORTED) writeInstruction({ sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
+      throw e;
+    }
     writeRelaySettings();
     await show();
   };
@@ -457,9 +542,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       await setSwitch({
         ...(typeof input.paused === 'boolean' ? { paused: input.paused } : {}),
         ...(typeof input.fold === 'boolean' ? { fold: input.fold } : {}),
+        ...(typeof input.autoDocuments === 'boolean' ? { autoDocuments: input.autoDocuments } : {}),
       });
     }
     return panelState();
+  });
+
+  // The section "Documents": stop a run, allow a refused document, take a permission back.
+  orca.panels.handle('sr.documents', async (input) => {
+    let problem: DocumentProblem | null = null;
+    if (isObject(input)) {
+      if (typeof input.cancel === 'string') problem = problemOf(await request('/documents/cancel', { id: input.cancel }));
+      else if (typeof input.allow === 'string') problem = problemOf(await request('/documents/allow', { id: input.allow }));
+      else if (typeof input.remove === 'string') problem = problemOf(await request('/documents/remove', { path: input.remove }));
+    }
+    return { state: await panelState(), problem };
   });
 
   // Copies only the relay's path, as the Command setting needs it (review after step 4).
@@ -549,7 +646,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       // a call without numbers.
       if (r.started) {
         const u = r.usage;
-        void request('/tokens', { engine: `claude-code/${CHECK_MODEL}`, ...(u ? { in_tokens: u.input, out_tokens: u.output, cache_read: u.cacheRead, cache_write: u.cacheWrite } : {}) }).catch(() => {});
+        void reportLater('/tokens', { engine: `claude-code/${CHECK_MODEL}`, ...(u ? { in_tokens: u.input, out_tokens: u.output, cache_read: u.cacheRead, cache_write: u.cacheWrite } : {}) });
       }
       return { ok: r.ok, reason: r.reason, structured: r.structured, usage: r.usage, ended: r.ended };
     },
@@ -561,7 +658,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return (r.json.items as Array<{ text: string; translated: boolean }>).map((i) => (i.translated ? i.text : null));
     },
     report: (counts) => {
-      void request('/events', { counts }).catch(() => {});
+      void reportLater('/events', { counts });
     },
   });
   disposeChecks = () => checks.dispose();

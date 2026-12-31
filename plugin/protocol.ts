@@ -37,9 +37,31 @@ export interface TokenRow {
 /** `rateLimited`: how often the translator refused a request because of its request limit. */
 export type TokenState = Record<'today' | 'last_7_days' | 'last_30_days', { rows: TokenRow[]; rateLimited: number }>;
 
+/** The document tool, as the core reports it (core 0.21.0, `GET /documents`). */
+export interface DocumentState {
+  running: { id: string; name: string; folder: string; running: boolean; done: number; total: number }[];
+  /** Refused documents that the user can allow: their folder, or only the file. */
+  blocked: { id: string; name: string; folder: string; scope: 'folder' | 'file' }[];
+  /** Folders and files that the user allowed. */
+  approved: string[];
+  /** A permission could not be stored yet: it would change back with the next start of the core. */
+  unsaved: boolean;
+  /** The core's port when Orca cannot reach the document tool there. */
+  wrongPort: number | null;
+}
+
+/** Why a press in the section "Documents" did not do what the user asked. */
+export type DocumentProblem = 'changed' | 'unknown' | 'not-saved' | 'failed';
+
+export interface DocumentAnswer {
+  state: PanelState;
+  problem: DocumentProblem | null;
+}
+
 export interface PanelState {
   versions: { plugin: string; core: string; relay: string | null };
-  core: { kind: 'ready' | 'starting' | 'failed'; version?: string; reason?: string };
+  /** note: the core runs, but not as the user asked (for example with the old port). */
+  core: { kind: 'ready' | 'starting' | 'failed'; version?: string; reason?: string; note?: string };
   /**
    * The translator as the core reports it; null while the core does not run. `notReady`: why the
    * settings do not let it work (`unconfigured`, `incomplete`, `not-approved`, `insecure-key`);
@@ -73,7 +95,9 @@ export interface PanelState {
     isCopy: boolean | null;
     problem: { at: number; kind: string; version: string } | null;
   };
-  switches: { paused: boolean; fold: boolean };
+  switches: { paused: boolean; fold: boolean; autoDocuments: boolean };
+  /** Null: the core does not run, or it is older than 0.21.0. */
+  documents: DocumentState | null;
   /** Null: the core does not run, or it is older than 0.20.0. */
   tokens: TokenState | null;
   /**

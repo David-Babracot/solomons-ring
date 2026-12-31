@@ -234,16 +234,37 @@ test('documents: a translated file that changes during the run is not overwritte
 test('pace: background work waits when the last minute was busy, a chat reply does not', async () => {
   const b = fake((r) => `訳:${r.text}`, { backgroundPerMinute: 3 });
   const e = engineOf(b);
-  e.paceWindowMs = 2000;
-  const t0 = Date.now();
-  const doc = e.translate({ text: 'One.\n\nTwo.\n\nThree.\n\nFour.', kind: 'document', background: true, deadlineMs: 20_000 });
-  await until(() => b.seen.length >= 3);
-  assert.equal(b.seen.length, 3, 'the fourth piece waits');
-  await e.translate({ text: 'A chat reply.', session: 's' });
-  assert.ok(Date.now() - t0 < 1900 && b.seen.length === 4, 'the chat reply went ahead');
-  const r = await doc;
-  assert.equal(r.status, 'ok');
-  assert.ok(Date.now() - t0 >= 1990, 'the fourth piece came after the window');
+  // The clock stands still until the test moves it: no speed of the computer matters.
+  const real = Date.now;
+  let at = real();
+  Date.now = () => at;
+  try {
+    const doc = e.translate({ text: 'One.\n\nTwo.\n\nThree.\n\nFour.', kind: 'document', background: true, deadlineMs: 600_000 });
+    const turns = async (done: () => boolean) => {
+      for (let i = 0; i < 2000 && !done(); i++) await sleep(5);
+    };
+    await turns(() => b.seen.length >= 3);
+    await sleep(50);
+    assert.equal(b.seen.length, 3, 'the fourth piece waits');
+    await e.translate({ text: 'A chat reply.', session: 's' });
+    assert.equal(b.seen.length, 4, 'the chat reply went ahead');
+    at += e.paceWindowMs + 10;
+    // A new request looks at the queue again, as the timer does after the window.
+    await e.translate({ text: 'Another chat reply.', session: 's' });
+    assert.equal((await doc).status, 'ok');
+    assert.equal(b.seen.at(-1)!.text, 'Four.');
+  } finally {
+    Date.now = real;
+  }
+});
+
+test('pace: the waiting background work goes on by itself when the minute is over', async () => {
+  const b = fake((r) => `訳:${r.text}`, { backgroundPerMinute: 1 });
+  const e = engineOf(b);
+  e.paceWindowMs = 100;
+  // No other request wakes the queue: only its own timer does.
+  assert.equal((await e.translate({ text: 'One.\n\nTwo.\n\nThree.', kind: 'document', background: true, deadlineMs: 60_000 })).status, 'ok');
+  assert.equal(b.seen.length, 3);
 });
 
 test('pace: only the PLaMo API outside this PC; each refusal is counted', async () => {
@@ -286,7 +307,7 @@ test('long documents: a call answers in time, the next call gets the result, one
   const order: string[] = [];
   const ctx: ToolContext = {
     entrance: 'http',
-    waitMs: 60,
+    waitMs: 0,
     language: async () => ja,
     translator: () => async (text) => {
       most = Math.max(most, ++active);
@@ -298,7 +319,7 @@ test('long documents: a call answers in time, the next call gets the result, one
   };
   const [first, other] = await Promise.all([callTool('translate_document', { path: a }, ctx), callTool('translate_document', { path: b }, ctx)]);
   assert.equal(first.isError, false);
-  assert.match(first.content[0].text, /^Not finished yet: \d of 3 chunks are done.*Call translate_document again with the same arguments/);
+  assert.match(first.content[0].text, /^Not finished yet: (?:\d of 3 chunks are done|the document waits for another one).*Call translate_document again with the same arguments/);
   assert.match(other.content[0].text, /^Not finished yet: the document waits for another one/);
   assert.match((await callTool('translate_document', { path: a, force: true }, ctx)).content[0].text, /is being translated now/);
   await until(() => existsSync(join(dir, 'b.ja.md')));
@@ -307,19 +328,20 @@ test('long documents: a call answers in time, the next call gets the result, one
   assert.match((await callTool('translate_document', { path: b }, ctx)).content[0].text, /1 chunks, 1 translated/);
   assert.deepEqual([order, most], [['One.', 'Two.', 'Three.', 'Other.'], 1]);
   // A later call is a new run.
-  assert.match((await callTool('translate_document', { path: a }, ctx)).content[0].text, /3 kept from the last run/);
+  assert.match((await callTool('translate_document', { path: a }, { ...ctx, waitMs: 60_000 })).content[0].text, /3 kept from the last run/);
 
   // The document changed after the run ended unseen: a new run, not the old answer.
   writeFileSync(b, 'Other, changed.\n\nMore.\n\nAnd more.\n');
   assert.match((await callTool('translate_document', { path: b }, ctx)).content[0].text, /^Not finished yet/);
   await until(() => readFileSync(join(dir, 'b.ja.md'), 'utf8').includes('訳:And more.'));
   writeFileSync(b, 'Again changed.\n');
-  assert.match((await callTool('translate_document', { path: b }, ctx)).content[0].text, /1 chunks, 1 translated/);
+  const patient = { ...ctx, waitMs: 60_000 };
+  assert.match((await callTool('translate_document', { path: b }, patient)).content[0].text, /1 chunks, 1 translated/);
 
   // A failed run does not block the next document.
-  const bad: ToolContext = { ...ctx, translator: () => async () => { throw new Error('the core stopped'); } };
+  const bad: ToolContext = { ...patient, translator: () => async () => { throw new Error('the core stopped'); } };
   writeFileSync(a, 'New text.\n');
   const f = await callTool('translate_document', { path: a }, bad);
   assert.deepEqual([f.isError, f.content[0].text], [true, 'the core stopped']);
-  assert.equal((await callTool('translate_document', { path: a }, ctx)).isError, false);
+  assert.equal((await callTool('translate_document', { path: a }, patient)).isError, false);
 });

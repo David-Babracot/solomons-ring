@@ -28,6 +28,10 @@ export const INSTRUCTION = 'instruction.md';
 export interface RelayFiles {
   /** The relay that this plugin version carries. */
   sourceExe: string;
+  /** False: Claude calls the document tool only when the user asks (the switch in the panel). */
+  autoDocuments?: boolean;
+  /** The target language: the Japanese examples of the instruction are for Japanese only. */
+  language?: string;
   /** The instruction for Claude (`relay/instruction.md`). */
   sourceInstruction: string;
   /** The stable folder, for example `%LOCALAPPDATA%\solomons-ring\bin`. */
@@ -52,6 +56,33 @@ const realFs: Fs = { unlink: unlinkSync, rename: renameSync };
 
 const sha256 = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex');
 
+const DOCUMENTS_HEADING = '# Markdown documents for the user';
+
+/** The instruction without the rule that Claude has reports translated without a request. */
+export function withoutAutoDocuments(text: string): string {
+  const at = text.indexOf(DOCUMENTS_HEADING);
+  if (at < 0) throw new Error('the instruction for Claude has no section on documents');
+  const next = text.indexOf('\n# ', at + 1);
+  const rule =
+    '# Markdown documents\nCall the tool `translate_document` of the MCP server `solomons-ring` only when the user asks for a translation of a document. ' +
+    'The language of a document follows the request of the user and the rules of the project.\n';
+  return text.slice(0, at) + rule + (next < 0 ? '' : text.slice(next));
+}
+
+/** For other languages, the examples with Japanese data become general ones. */
+export function withoutJapaneseExamples(text: string): string {
+  return text
+    .replace(/ For example, with Japanese data write .*$/m, ' For example, keep the name of a branch and a currency unit as the data writes them.')
+    .replace(/: "Monthly costs of [^"]*", not "Costs of [^"]*"\./, ': "Monthly costs of <name> (<unit>)", not "Costs of <name> (<unit>)".');
+}
+
+/** Writes the instruction for Claude; new chats read it at their start. Throws when it cannot. */
+export function writeInstruction(files: Pick<RelayFiles, 'sourceInstruction' | 'binDir' | 'autoDocuments' | 'language'>): void {
+  let text = readFileSync(files.sourceInstruction, 'utf8');
+  if ((files.language ?? 'ja') !== 'ja') text = withoutJapaneseExamples(text);
+  writeIfChanged(join(files.binDir, INSTRUCTION), files.autoDocuments === false ? withoutAutoDocuments(text) : text);
+}
+
 /** Copies the relay and the instruction when they differ from the stable copy. */
 export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
   const target = join(files.binDir, RELAY_EXE);
@@ -69,7 +100,7 @@ export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
         }
       }
     }
-    if (existsSync(files.sourceInstruction)) writeIfChanged(join(files.binDir, INSTRUCTION), readFileSync(files.sourceInstruction, 'utf8'));
+    if (existsSync(files.sourceInstruction)) writeInstruction(files);
     if (existsSync(target) && sha256(target) === sha256(files.sourceExe)) return { status: 'current', path: target };
     // A name of this worker run: two workers never share the staging file.
     const fresh = `${target}.${process.pid}.new`;
@@ -171,6 +202,8 @@ export function writeIfChanged(path: string, text: string): boolean {
 export interface PluginState {
   paused: boolean;
   fold: boolean;
+  /** Claude has reports and memos translated without a request (plugin 0.9.0). */
+  autoDocuments: boolean;
   /** Orca's UI language, as the panel last reported it (the worker has no locale of its own). */
   locale: string;
 }
@@ -178,11 +211,12 @@ export interface PluginState {
 export const PLUGIN_STATE_FILE = 'plugin.json';
 
 export function readPluginState(dataDir: string): PluginState {
-  const state: PluginState = { paused: false, fold: true, locale: 'en' };
+  const state: PluginState = { paused: false, fold: true, autoDocuments: true, locale: 'en' };
   try {
     const raw = JSON.parse(readFileSync(join(dataDir, PLUGIN_STATE_FILE), 'utf8'));
     if (typeof raw.paused === 'boolean') state.paused = raw.paused;
     if (typeof raw.fold === 'boolean') state.fold = raw.fold;
+    if (typeof raw.autoDocuments === 'boolean') state.autoDocuments = raw.autoDocuments;
     if (typeof raw.locale === 'string' && LOCALE_TAG.test(raw.locale)) state.locale = raw.locale;
   } catch {
     // No file yet: the defaults.

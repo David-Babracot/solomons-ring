@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
-import { request } from 'node:http';
+import { Agent, request } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -151,8 +151,27 @@ test('app: bad JSON is 400, a huge body is 413', async () => {
   try {
     assert.equal((await call(core.port, 'POST', '/translate', bearer(core.token), '{ text')).status, 400);
     const huge = JSON.stringify({ text: 'x'.repeat(5 * 1024 * 1024) });
-    const r = await call(core.port, 'POST', '/translate', bearer(core.token), huge).catch(() => ({ status: 413, json: undefined }));
-    assert.equal(r.status, 413);
+    assert.equal((await call(core.port, 'POST', '/translate', bearer(core.token), huge)).status, 413);
+    // The same connection serves the next request (before core 0.20.1 it waited 6 s and failed).
+    const agent = new Agent({ keepAlive: true, maxSockets: 1 });
+    const sockets = new Set<unknown>();
+    const send = (body: string, headers: Record<string, string | number> = {}) =>
+      new Promise<{ status?: number; connection?: string }>((resolve, reject) => {
+        const q = request({ host: '127.0.0.1', port: core.port, method: 'POST', path: '/translate', agent, headers: { host: `127.0.0.1:${core.port}`, ...bearer(core.token), ...headers } }, (res) => {
+          res.resume();
+          res.on('end', () => resolve({ status: res.statusCode, connection: res.headers.connection }));
+        });
+        q.on('socket', (s) => sockets.add(s));
+        q.on('error', reject);
+        if (headers['content-length']) q.flushHeaders();
+        else q.end(body);
+      });
+    assert.equal((await send(huge)).status, 413);
+    assert.equal((await send(JSON.stringify({ text: 'Hello.' }))).status, 200);
+    assert.equal(sockets.size, 1);
+    // A size far above the limit is refused before the body arrives, and the connection ends.
+    assert.deepEqual(await send('', { 'content-length': 200 * 1024 * 1024 }), { status: 413, connection: 'close' });
+    agent.destroy();
   } finally {
     core.close('test');
   }
@@ -197,7 +216,7 @@ test('app: a second core on the same port ends without touching the token of the
   const { core, cfg } = await start();
   try {
     const exits: number[] = [];
-    await assert.rejects(startCore({ ...cfg, port: core.port }, { log: () => {}, backend: fake, onExit: (c) => exits.push(c) }));
+    await assert.rejects(startCore({ ...cfg, port: core.port }, { log: () => {}, backend: fake, lockWaitMs: 0, onExit: (c) => exits.push(c) }));
     assert.deepEqual(exits, [0]);
     assert.equal(readFileSync(join(cfg.dataDir, TOKEN_FILE), 'utf8'), core.token);
   } finally {

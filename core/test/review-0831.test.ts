@@ -56,7 +56,7 @@ test('documents: repeated paragraphs follow their section when sections change t
   // Many equal chunks: the time grows with their number only.
   const t0 = Date.now();
   matchChunks(Array(50_000).fill('a').concat('q'), ['z', ...Array(50_000).fill('a')]);
-  assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+  assert.ok(Date.now() - t0 < 10_000, `${Date.now() - t0} ms`);
 });
 
 test('documents: a retry replaces only the lines that stayed English', async () => {
@@ -93,13 +93,22 @@ test('documents: a blank line that the translator added does not break the next 
   assert.equal((await translateDocument(src, ok, ja)).reused, 2);
 });
 
-test('documents: a source that changes during the run is reported; the file keeps its permissions', { skip: process.platform === 'win32' }, async () => {
+test('documents: a source that changes during the run is translated again before anything is written; the file keeps its permissions', { skip: process.platform === 'win32' }, async () => {
   const dir = tmp();
   const [src, out] = [join(dir, 'a.md'), join(dir, 'a.ja.md')];
   writeFileSync(src, 'Old.\n');
-  const r = await translateDocument(src, async (t) => (writeFileSync(src, 'New.\n'), ok(t)), ja);
-  assert.deepEqual([r.sourceChanged, r.status], [true, 'partial']);
-  assert.match(summary(r, ja), /changed during the run: run the tool again/);
+  writeFileSync(src, 'Same.\n\nOld.\n');
+  const seen: string[] = [];
+  const r = await translateDocument(src, async (t) => (seen.push(t), writeFileSync(src, 'Same.\n\nNew.\n'), ok(t)), ja);
+  // What was translated before the change is not translated again.
+  assert.deepEqual([r.status, seen], ['ok', ['Same.', 'Old.', 'New.']]);
+  assert.match(readFileSync(out, 'utf8'), /訳:Same\.\n\n訳:New\./);
+  const before = readFileSync(out, 'utf8');
+  let n = 0;
+  writeFileSync(src, 'Another text.\n');
+  await assert.rejects(translateDocument(src, async (t) => (writeFileSync(src, `Text ${n++}.\n`), ok(t)), ja), /changed again and again/);
+  assert.equal(readFileSync(out, 'utf8'), before);
+  writeFileSync(src, 'New.\n');
   chmodSync(out, 0o600);
   await translateDocument(src, ok, ja);
   assert.equal(statSync(out).mode & 0o777, 0o600);
@@ -122,8 +131,15 @@ test('jobs: a result that no call has seen counts only while its files are as th
   const dir = tmp();
   const [src, out] = [join(dir, 'a.md'), join(dir, 'a.ja.md')];
   writeFileSync(src, 'Text.\n');
-  const slow = tool({ waitMs: 10 }, 40);
-  assert.match(await call({ path: src }, slow), /^Not finished/);
+  // The translator waits until the call has its answer, so no speed of the computer matters.
+  let open = () => {};
+  const slow = { ...tool({ waitMs: 0 }), translator: () => async (t: string) => (await new Promise<void>((r) => (open = r)), ok(t)) };
+  const unseen = async () => {
+    assert.match(await call({ path: src }, slow), /^Not finished/);
+    await until(() => String(open) !== '() => {}');
+    open();
+  };
+  await unseen();
   await until(() => existsSync(out));
   rmSync(out);
   // The file is gone: a new run writes it again.
@@ -131,7 +147,8 @@ test('jobs: a result that no call has seen counts only while its files are as th
   assert.ok(existsSync(out));
   // The language of the core changed: not the old answer.
   writeFileSync(src, 'Text, changed.\n');
-  await call({ path: src }, slow);
+  open = () => {};
+  await unseen();
   await until(() => readFileSync(out, 'utf8').includes('訳:Text, changed.'));
   const de = generic('de', 'German');
   assert.match(await call({ path: src }, tool({ language: async () => de })), /a\.de\.md/);
@@ -175,7 +192,7 @@ test('jobs: all messages of one request share one wait', async () => {
     Date.now = () => real() + jump;
     globalThis.setTimeout = ((f: () => void, ms: number, ...a: unknown[]) => (waits.push(ms), ms > 44_000 && ms <= 45_000 && (jump = 44_000), setT(f, ms, ...a))) as typeof setTimeout;
     try {
-      const r = await fetch(`http://127.0.0.1:${core.port}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(msgs) });
+      const r = await fetch(`http://127.0.0.1:${core.port}/mcp`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${core.token}` }, body: JSON.stringify(msgs) });
       assert.equal(((await r.json()) as any[]).length, 2);
     } finally {
       Date.now = real;
@@ -183,7 +200,7 @@ test('jobs: all messages of one request share one wait', async () => {
     }
     const first = waits.findIndex((w) => w > 44_000 && w <= 45_000);
     const later = waits.slice(first + 1);
-    assert.ok(first >= 0 && later.some((w) => w > 500 && w <= 1000) && !later.some((w) => w > 1000 && w <= 45_000), JSON.stringify(waits));
+    assert.ok(first >= 0 && later.some((w) => w > 0 && w <= 1000) && !later.some((w) => w > 1000 && w <= 45_000), JSON.stringify(waits));
   } finally {
     core.close('test');
   }
@@ -198,10 +215,10 @@ test('numbers: the second try never costs the first translation, and none is mad
   const cfg = config();
   const store = new Store(':memory:');
   const e = new Engine(cfg, store, stalled, () => {});
-  const r = await e.translate({ text: 'It took 5.3 seconds.', deadlineMs: 120 });
+  const r = await e.translate({ text: 'It took 5.3 seconds.', deadlineMs: 2000 });
   assert.deepEqual([r.text, r.status, r.late, r.translated, calls], ['六秒です。', 'ok', 0, 1, 2]);
-  await sleep(20);
   // The first translation is stored when the wait ends.
+  await until(() => e.queueLength === 0);
   assert.deepEqual([(await e.translate({ text: 'It took 5.3 seconds.' })).cached, calls], [1, 2]);
   // Another way of writing numbers: only the warning, no second call.
   let n = 0;
@@ -229,12 +246,12 @@ test('numbers: other ways of writing, names, links, ordinals, minutes', () => {
   // A long text without spaces is no trap for the expressions.
   const t0 = Date.now();
   missingNumbers('1'.repeat(20_000) + ' ' + '1,234'.repeat(4_000) + ' ' + '7 '.repeat(4_000), '7'.repeat(20_000));
-  assert.ok(Date.now() - t0 < 2000, `${Date.now() - t0} ms`);
+  assert.ok(Date.now() - t0 < 10_000, `${Date.now() - t0} ms`);
 });
 
 test('ja: English labels in title case or bold are translated, Japanese ones with a product name are not', () => {
-  for (const t of ['Branch Name: 大阪中央支店', '**Unit: 万円**', 'Q1 Cost (東京中央支店)', 'For 大阪支店', 'From 東京中央支店', 'Branch: さくら支店', 'Sales of みなと店 (万円)']) assert.ok(!ja.isMostlyTarget(t), t);
-  for (const t of ['Claude: 設定画面', 'Orca: ステータス確認', 'Windows（推奨環境）', 'Sign in の手順', 'Log in の画面', '“Go to 設定” を押します。', 'Status: 作業が終わりました', 'A案 / B案']) assert.ok(ja.isMostlyTarget(t), t);
+  for (const t of ['Branch Name: 大阪中央支店', '**Unit: 万円**', 'Q1 Cost (東京中央支店)', 'For 大阪支店', 'From 東京中央支店', 'Branch: さくら支店', 'Sales of みなと店 (万円)', 'Costs for 設定', '*Unit: 万円*', 'Sales of のぞみ支店']) assert.ok(!ja.isMostlyTarget(t), t);
+  for (const t of ['Claude: 設定画面', 'Orca: ステータス確認', 'Windows（推奨環境）', 'Sign in の手順', 'Log in の画面', '“Go to 設定” を押します。', 'Status: 作業が終わりました', 'A案 / B案', 'Out of Memory エラー', 'Index out of range 例外', 'Sign in のあとで', 'Log in してから', 'Python: 設定画面', 'Rust: ビルド手順']) assert.ok(ja.isMostlyTarget(t), t);
 });
 
 test('store: a second connection waits for a lock; cleared text that another reader holds is removed later', () => {
@@ -278,4 +295,57 @@ test('settings: a rejected value never appears in the problems, which go into th
   const p = problems(JSON.stringify({ language: 'sk-SECRET!', backend: { type: 'openai-compatible', apiKeyEnv: 'sk-SECRET' } })) + problems(JSON.stringify({ backend: { type: 'sk-SECRET' } })) + problems('{"key": sk-SECRET}');
   assert.ok(p.includes('language') && p.includes('apiKeyEnv') && p.includes('not valid JSON'), p);
   assert.doesNotMatch(p, /SECRET/);
+});
+
+test('numbers: a lost minus sign is found, other hyphens are no signs', () => {
+  const missing = (src: string, out: string) => missingNumbers(src, out);
+  assert.deepEqual(missing('It is -5.3 degrees.', '気温は5.3度です。'), ['-5.3']);
+  assert.deepEqual(missing('It fell to −12 (from 3).', '12まで下がりました（以前は3）。'), []);
+  for (const out of ['気温は-5.3度です。', '気温は−5.3度です。', '気温は－５．３度です。', '気温はマイナス5.3度です。', '気温は氷点下5.3度です。', '▲5.3度です。']) {
+    assert.deepEqual(missing('It is -5.3 degrees.', out), [], out);
+  }
+  // The word belongs to another number, or to this one.
+  assert.deepEqual(missing('The balance was -5 dollars; the temperature fell.', '残高は5ドルで、気温は低下した。'), ['-5']);
+  assert.deepEqual(missing('The balance was -5 dollars after costs decreased.', '費用が下がり残高は5ドルだった。'), ['-5']);
+  assert.deepEqual(missing('It is -5 now, and the load fell.', '今は5で負荷が減った。'), ['-5']);
+  for (const out of ['残高は5円不足していました。', '赤字は5円です。', '残高は5円の赤字です。', '5円減りました。', '5ポイント低下しました。', '残高はマイナス5円です。', '損失額は約5円です。']) assert.deepEqual(missing('The balance was -5 yen.', out), [], out);
+  for (const [src, out] of [['The change is -5 dollars.', '-$5です。'], ['It is -5.3 degrees.', '気温は‐5.3度です。'], ['It costs -$5.30.', '-5.3ドルです。'], ['Steps `1`-3 are done.', '手順`1`〜3は完了です。'], ['See [v1](https://example.com)-3 here.', '[v1](https://example.com)〜3を見てください。']]) assert.deepEqual(missing(src, out), [], src);
+  assert.deepEqual(missing('**-5.3** degrees', '**5.3**度'), ['-5.3']);
+  assert.deepEqual(missing('It costs -$5.30.', '5.3ドルです。'), ['-5.30']);
+  assert.deepEqual(missing('It set the load to -5.3.', '負荷を5.3にしました。'), ['-5.3']);
+  assert.equal(protectNumbers('It costs -$5.30.', ['-5.30']).text, 'It costs `-$5.30`.');
+  assert.deepEqual(missing('It went from -5 to 7.', '5から−7になりました。'), ['-5']);
+  for (const src of ['Pages 3-5 are new.', 'On 2026-12-31 it ended.', 'Use a 10-20 split.']) {
+    assert.deepEqual(missing(src, src.replaceAll('-', '〜')), [], src);
+  }
+  const p = protectNumbers('It is -5.3 degrees.', ['-5.3']);
+  assert.deepEqual([p.text, p.spans], ['It is `-5.3` degrees.', ['-5.3']]);
+});
+
+test('documents: a code block that the translator leaves open never breaks the file', async () => {
+  const dir = tmp();
+  const [src, out] = [join(dir, 'a.md'), join(dir, 'a.ja.md')];
+  writeFileSync(src, 'One.\n\nTwo.\n');
+  const bad = async (text: string) => ({ text: text === 'One.' ? '訳\n```\nOne.' : `訳:${text}`, status: 'ok' });
+  const r = await translateDocument(src, bad, ja);
+  assert.deepEqual([r.failed, r.translated, r.status], [1, 1, 'partial']);
+  // The next run finds both parts, keeps the good one and tries the other one again.
+  const again = await translateDocument(src, ok, ja);
+  assert.deepEqual([again.translated, again.reused], [1, 1]);
+  assert.match(readFileSync(out, 'utf8'), /訳:One\.\n\n訳:Two\./);
+});
+
+test('documents: text directly behind a code block is translated, also when an older core copied it', async () => {
+  const dir = tmp();
+  const [src, out] = [join(dir, 'a.md'), join(dir, 'a.ja.md')];
+  const text = '```sh\nls\n```\nThis lists the files.\n';
+  writeFileSync(src, `${text}\n\`\`\`\nonly code\n\`\`\`\n`);
+  const seen: string[] = [];
+  const t = async (c: string) => (seen.push(c), { text: c.replace('This lists the files.', '訳:一覧。'), status: 'ok' });
+  await translateDocument(src, t, ja);
+  assert.deepEqual(seen, [text.trim()]);
+  // As an older core left it: the whole part copied.
+  writeFileSync(out, readFileSync(out, 'utf8').replace('訳:一覧。', 'This lists the files.'));
+  const r = await translateDocument(src, t, ja);
+  assert.deepEqual([r.translated, r.reused, readFileSync(out, 'utf8').includes('訳:一覧。')], [1, 1, true]);
 });

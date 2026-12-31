@@ -32,6 +32,12 @@ export interface Health {
   };
 }
 
+/** The process that this worker started itself; only such a process is ever ended by force. */
+export interface SpawnedCore {
+  ended(): boolean;
+  kill(): void;
+}
+
 export interface ManagerDeps {
   /** The core version that this plugin carries. */
   version: string;
@@ -42,7 +48,11 @@ export interface ManagerDeps {
   /** A POST with the core's token; the status code, or 0 when the core does not answer. */
   post(path: string, body: unknown): Promise<number>;
   /** Starts the core as a detached process with the owner and the API key in its environment. */
-  spawnCore(): void;
+  spawnCore(): SpawnedCore | void;
+  /** Stops a core of our data folder on another port; the reason when it cannot (core 0.20.1). */
+  stopElsewhere?(): Promise<string | undefined>;
+  /** Names a core that holds the data folder and does not answer. */
+  holder?(): string | undefined;
   sleep(ms: number): Promise<void>;
   log(msg: string): void;
 }
@@ -58,6 +68,8 @@ export class CoreManager {
   private deps: ManagerDeps;
   private busy: Promise<CoreState> | undefined;
   state: CoreState = { kind: 'starting' };
+  /** Why the old settings are in use, until the next restart. */
+  private oldSettings: string | undefined;
 
   constructor(deps: ManagerDeps) {
     this.deps = deps;
@@ -75,7 +87,7 @@ export class CoreManager {
 
   /** The health of the owned core, from the regular check; ignored while a run changes the core. */
   refresh(h: Health): void {
-    if (!this.busy) this.state = { kind: 'ready', health: h };
+    if (!this.busy) this.state = { kind: 'ready', health: h, ...this.stays() };
   }
 
   /** Runs `job` after the current run; ensure() and restart() never overlap (review after step 4). */
@@ -124,19 +136,28 @@ export class CoreManager {
   private async start(): Promise<CoreState> {
     const d = this.deps;
     this.set({ kind: 'starting' });
+    const elsewhere = await d.stopElsewhere?.();
+    if (elsewhere) return this.set({ kind: 'failed', reason: elsewhere });
+    let child: SpawnedCore | void;
     try {
-      d.spawnCore();
+      child = d.spawnCore();
     } catch (e) {
       return this.set({ kind: 'failed', reason: (e as Error).message });
     }
-    for (let i = 0; i < 80; i++) {
+    // A core that ends at its start leaves the port to another one, which may need a moment more.
+    let after = 0;
+    for (let i = 0; i < 80 && after < 8; i++) {
       await d.sleep(250);
+      if (child?.ended()) after++;
       const h = await d.health();
       if (isCore(h)) {
         if (h.version !== d.version) return this.set({ kind: 'failed', reason: `a core ${h.version} started instead of ${d.version}` });
         return this.adopt(h, 'started');
       }
     }
+    if (child?.ended()) return this.set({ kind: 'failed', reason: d.holder?.() ?? 'the core ended at its start; see core.log' });
+    // A core that hangs would keep the lock of the data folder, and no later start could succeed.
+    child?.kill();
     return this.set({ kind: 'failed', reason: 'the core did not answer within 20 s; see core.log' });
   }
 
@@ -147,16 +168,37 @@ export class CoreManager {
       if (code !== 200) return this.set({ kind: 'ready', health: h, note: `the core did not accept the owner (${code})` });
     }
     if (this.state.kind !== 'ready') d.log(`core ${h.version} ${how}, pid ${h.pid}`);
-    return this.set({ kind: 'ready', health: { ...h, owner_pid: d.ownerPid } });
+    return this.set({ kind: 'ready', health: { ...h, owner_pid: d.ownerPid }, ...this.stays() });
   }
 
-  /** Ends the core (keeping the model) and starts it again, for example after a settings change. */
-  restart(): Promise<CoreState> {
+  /**
+   * Ends the core (keeping the model) and starts it again, for example after a settings change.
+   * `change` takes the new settings: after the current run, which would otherwise wait for its core
+   * at the new port. It returns a function that takes the old ones back when they differ: when no core
+   * starts with the new settings, the service goes on with the old ones and says so.
+   */
+  restart(change?: () => (() => void) | void): Promise<CoreState> {
     return this.queue(async () => {
-      const h = await this.deps.health();
-      if (isCore(h) && !(await this.stop(h))) return this.set({ kind: 'failed', reason: 'the core does not stop' });
-      return this.run();
+      this.oldSettings = undefined;
+      const back = change?.();
+      const now = await this.replace();
+      if (now.kind !== 'failed' || !back) return now;
+      this.deps.log(`the new settings do not work (${now.reason}): back to the old ones`);
+      back();
+      this.oldSettings = `the new settings do not work, the old ones stay in use: ${now.reason}`;
+      const old = await this.run();
+      return old.kind === 'ready' ? old : this.set(now);
     });
+  }
+
+  private stays(): { note?: string } {
+    return this.oldSettings ? { note: this.oldSettings } : {};
+  }
+
+  private async replace(): Promise<CoreState> {
+    const h = await this.deps.health();
+    if (isCore(h) && !(await this.stop(h))) return this.set({ kind: 'failed', reason: 'the core does not stop' });
+    return this.run();
   }
 
   private set(s: CoreState): CoreState {

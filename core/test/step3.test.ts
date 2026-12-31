@@ -66,7 +66,7 @@ test('mcp: initialize and tools/list without a token; wrong token, Origin and GE
     const list = await call(core.port, 'POST', '/mcp', {}, rpc(3, 'tools/list'));
     const tool = list.json.result.tools[0];
     assert.equal(tool.name, 'translate_document');
-    assert.deepEqual(Object.keys(tool.inputSchema.properties), ['path', 'cwd', 'force']);
+    assert.deepEqual(Object.keys(tool.inputSchema.properties), ['path', 'cwd', 'force', 'cancel']);
     assert.match(tool.description, /Japanese copy/);
     const discover = await call(core.port, 'POST', '/mcp', {}, rpc(4, 'server/discover'));
     assert.equal(discover.json.error.code, -32601);
@@ -90,7 +90,7 @@ test('mcp: translate_document over HTTP, then only the changed paragraphs', asyn
   writeFileSync(src, '# Guide\n\nFirst paragraph.\n\nSecond paragraph.\n');
   try {
     seen.length = 0;
-    const r1 = await call(core.port, 'POST', '/mcp', {}, toolCall(1, { path: src }));
+    const r1 = await call(core.port, 'POST', '/mcp', { authorization: `Bearer ${core.token}` }, toolCall(1, { path: src }));
     assert.equal(r1.json.result.isError, false, JSON.stringify(r1.json));
     assert.match(r1.json.result.content[0].text, /3 chunks, 3 translated/);
     const out = join(dir, 'guide.ja.md');
@@ -99,7 +99,7 @@ test('mcp: translate_document over HTTP, then only the changed paragraphs', asyn
     writeFileSync(src, '# Guide\n\nFirst paragraph.\n\nSecond paragraph, changed.\n');
     seen.length = 0;
     // A relative path with the agent's working directory.
-    const r2 = await call(core.port, 'POST', '/mcp', {}, toolCall(2, { path: 'guide.md', cwd: dir }));
+    const r2 = await call(core.port, 'POST', '/mcp', { authorization: `Bearer ${core.token}` }, toolCall(2, { path: 'guide.md', cwd: dir }));
     assert.match(r2.json.result.content[0].text, /3 chunks, 1 translated, 2 kept/);
     assert.deepEqual(seen, ['Second paragraph, changed.']);
     assert.deepEqual(readdirSync(dir).sort(), ['guide.ja.md', 'guide.md']);
@@ -115,7 +115,7 @@ test('mcp: HTTP calls need an absolute .md path and never take out', async () =>
   writeFileSync(join(dir, 'a.md'), 'Hello.\n');
   try {
     const err = async (args: unknown) => {
-      const r = await call(core.port, 'POST', '/mcp', {}, toolCall(1, args));
+      const r = await call(core.port, 'POST', '/mcp', { authorization: `Bearer ${core.token}` }, toolCall(1, args));
       assert.equal(r.json.result.isError, true, JSON.stringify(args));
       return r.json.result.content[0].text as string;
     };

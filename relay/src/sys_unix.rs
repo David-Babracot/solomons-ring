@@ -50,9 +50,16 @@ pub struct Tie {
 }
 
 impl Tie {
-    /// `claude` has ended by itself: the watcher goes without touching its process id, which the
-    /// system may give to another program.
-    pub fn release(mut self) {
+    /// `claude` has ended by itself. Helpers that it left in its group end too, as in the job object
+    /// of Windows: the watcher does this without the relay (a living group keeps its number).
+    /// Without helpers the watcher goes without touching the number, which the system may give to
+    /// another program.
+    pub fn release(mut self, group: Option<u32>) {
+        let left = group.and_then(|pid| i32::try_from(pid).ok()).is_some_and(|pid| unsafe { kill(-pid, 0) } == 0);
+        if left {
+            drop(self.input);
+            return;
+        }
         let _ = self.input.write_all(b"x");
         drop(self.input);
         let _ = self.watcher.wait();

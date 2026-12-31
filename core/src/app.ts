@@ -16,6 +16,12 @@
 //   GET  /recent/<id>  one of them with its pieces, for the translation check of the panel
 //   POST /mcp        MCP over HTTP (JSON-RPC, plain JSON answers): the document tool
 //                    `translate_document` for agents in Orca (the plugin manifest declares it)
+//   GET  /documents  the documents that are translated now, the refused ones, and the folders that
+//                    the user allowed (core 0.21.0; the panel shows them)
+//   POST /documents/expect  {path}: the relay saw Claude call the tool for this document
+//   POST /documents/folder  {folder}: an agent of Orca works in this folder
+//   POST /documents/allow {id}, /documents/remove {path}, /documents/cancel {id}: the user's
+//                    answers in the panel
 //   POST /prefetch   {text, cwd?, session?}: queue the finished part of a reply, return at once
 //   POST /warm       starts the back end's server early
 //   POST /focus      {session}: this session goes first in the queue
@@ -43,7 +49,8 @@
 //
 // `/mcp` is the exception to the token (step 3): Orca passes a manifest `url` server to the agents
 // without headers, and the token changes at each start. The Host and Origin checks still apply,
-// and the endpoint only makes or refreshes `name.<code>.md` beside an existing `.md` file named by
+// the document must be one that an agent of Orca works with or that the user allowed
+// (`doc-access.ts`), and the endpoint only makes or refreshes `name.<code>.md` beside an existing `.md` file named by
 // an absolute path; its answers hold counts, never document text (`mcp-protocol.ts`).
 
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -57,8 +64,12 @@ import { Store, type Purpose } from './cache.ts';
 import { TOKEN_FILE, type Config } from './config.ts';
 import { translateItems, MAX_ITEMS } from './items.ts';
 import { profileFor } from './languages/index.ts';
-import { handleRpc, WAIT_MS, type ToolContext } from './mcp-protocol.ts';
+import { cancelDocuments, documentRuns, handleRpc, localPath, WAIT_MS, type ToolContext } from './mcp-protocol.ts';
 import { RecentStore } from './recent.ts';
+import { LOCK_WAIT_MS, lockDataFolder } from './data-folder.ts';
+import { DocAccess } from './doc-access.ts';
+import { canListen } from './port.ts';
+import { clearRunning, writeRunning } from './running.ts';
 import { RelayStateStore } from './relay-state.ts';
 import { ShadowRunner, type ShadowDeps } from './shadow.ts';
 import { Engine } from './translate.ts';
@@ -68,6 +79,8 @@ export { VERSION };
 
 /** Request bodies larger than this are refused (a chat reply is far smaller). */
 const MAX_BODY = 4 * 1024 * 1024;
+/** A larger body is read to its end without keeping it, so the client gets its 413; beyond this the connection ends. */
+const MAX_DISCARDED = 16 * MAX_BODY;
 /** Sessions of the panel itself: their item translations are not question cards. */
 const INTERNAL_SESSIONS = new Set(['setup-panel', 'translation-check']);
 /**
@@ -81,7 +94,7 @@ const DOCUMENT_SESSION = 'document';
 const CLAUDE_ENGINE = /^claude-code\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const MAX_TOKENS_REPORTED = 100_000_000;
 /** Requests that need the token also with `auth: "transition"`: no old relay sends them. */
-const tokenAlways = (path: string) => path === '/recent' || path.startsWith('/recent/') || path === '/events' || path === '/tokens';
+const tokenAlways = (path: string) => path === '/recent' || path.startsWith('/recent/') || path === '/events' || path === '/tokens' || path === '/documents' || path.startsWith('/documents/');
 /** A question card of a chat, the explanations of a check, or texts of the panel and of other programs. */
 const itemsPurpose = (session: unknown): Purpose =>
   typeof session !== 'string' || session === '' ? 'other' : session === 'translation-check' ? 'check' : INTERNAL_SESSIONS.has(session) ? 'other' : 'question';
@@ -99,6 +112,10 @@ export interface CoreOptions {
   env?: Record<string, string | undefined>;
   /** The settings file of the parallel test of a second model (`shadow.ts`); none: no test. */
   shadowFile?: string;
+  /** For tests: the home folder, and how long a document call waits for the relay. */
+  documents?: { home?: string; waitMs?: number };
+  /** How long to wait for a core that still uses the data folder (tests). */
+  lockWaitMs?: number;
   /** For tests of the parallel test. */
   shadowDeps?: Partial<ShadowDeps>;
 }
@@ -139,11 +156,16 @@ function send(res: ServerResponse, code: number, body: unknown): void {
 async function readJson(req: IncomingMessage): Promise<any> {
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const c of req) {
+  // Told before: nothing of it is read, and the connection ends with the answer.
+  if (Number(req.headers['content-length']) > MAX_DISCARDED) throw new HttpError(413, 'the request is too large');
+  // Not destroyed when the loop ends early: the client still gets its answer.
+  for await (const c of req.iterator({ destroyOnReturn: false })) {
     size += (c as Buffer).length;
-    if (size > MAX_BODY) throw new HttpError(413, 'the request is too large');
-    chunks.push(c as Buffer);
+    if (size <= MAX_BODY) chunks.push(c as Buffer);
+    else chunks.length = 0;
+    if (size > MAX_DISCARDED) break;
   }
+  if (size > MAX_BODY) throw new HttpError(413, 'the request is too large');
   const text = Buffer.concat(chunks).toString('utf8');
   if (!text) return {};
   try {
@@ -159,9 +181,43 @@ function sameToken(given: string, token: string): boolean {
   return a.length === b.length && timingSafeEqual(a, b);
 }
 
-export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
-  const { log } = opts;
+/** Starts a core, after it has the data folder for itself (`data-folder.ts`). */
+export async function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   mkdirSync(cfg.dataDir, { recursive: true });
+  let unlock: (() => void) | undefined;
+  try {
+    unlock = await lockDataFolder(cfg.dataDir, opts.lockWaitMs ?? LOCK_WAIT_MS);
+  } catch (e) {
+    opts.log((e as Error).message);
+    opts.onExit?.(1);
+    throw e;
+  }
+  if (!unlock) {
+    // This one is not needed, as with a port that another core serves.
+    const message = 'another core uses the data folder; after a change of the port, restart the translation service in the panel';
+    opts.log(message);
+    opts.onExit?.(0);
+    throw new Error(message);
+  }
+  try {
+    // Before the database is opened: a core before 0.20.1 takes no lock and may still serve the port.
+    const free = await canListen(cfg.port);
+    if (!free.ok) {
+      opts.log(`core cannot listen on ${cfg.port}: ${free.code}`);
+      opts.onExit?.(free.code === 'EADDRINUSE' ? 0 : 1);
+      throw new Error(`core cannot listen on ${cfg.port}: ${free.code}`);
+    }
+    // So the worker can name a core that hangs before it listens.
+    if (cfg.port !== 0) writeRunning(cfg.dataDir, { port: cfg.port, pid: process.pid, starting: true }, opts.log);
+    return await startLocked(cfg, opts, unlock);
+  } catch (e) {
+    unlock();
+    throw e;
+  }
+}
+
+function startLocked(cfg: Config, opts: CoreOptions, unlock: () => void): Promise<Core> {
+  const { log } = opts;
   for (const p of cfg.settingsProblems) log(`settings: ${p}`);
   const store = new Store(cfg.dataDir);
   const env = opts.env ?? process.env;
@@ -205,6 +261,12 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   let closed = false;
   let ownerPid = opts.ownerPid;
 
+  const access = new DocAccess(cfg.dataDir, log, opts.documents);
+  /** The working folder that a request of the relay names: an agent works there. */
+  const learnFolder = (body: any) => {
+    if (typeof body.session === 'string' && body.session !== '' && body.kind !== 'document' && !INTERNAL_SESSIONS.has(body.session) && typeof body.cwd === 'string' && localPath(body.cwd)) access.learn(body.cwd);
+  };
+
   // The document tool inside the core: chunks go to the engine directly, as background work.
   const mcpContext: ToolContext = {
     entrance: 'http',
@@ -212,14 +274,14 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       if (notReady) throw new Error(notReadyText(notReady));
     },
     language: async () => lang,
-    translator: () => async (text, cwd, before) => {
-      const r = await engine.translate({ text, cwd, before, session: DOCUMENT_SESSION, kind: 'document', purpose: 'document', background: true, deadlineMs: 600_000 });
+    translator: () => async (text, cwd, before, signal) => {
+      const r = await engine.translate({ text, cwd, before, signal, session: DOCUMENT_SESSION, kind: 'document', purpose: 'document', background: true, deadlineMs: 600_000 });
       return { text: r.text, status: r.status };
     },
   };
 
   // MCP over HTTP: POST only, plain JSON answers, no sessions, no event stream.
-  const handleMcp = async (req: IncomingMessage, res: ServerResponse): Promise<void> => {
+  const handleMcp = async (req: IncomingMessage, res: ServerResponse, withToken: boolean): Promise<void> => {
     if (req.method !== 'POST') {
       res.writeHead(405, { Allow: 'POST', 'Content-Length': 0 });
       res.end();
@@ -234,7 +296,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     const until = Date.now() + WAIT_MS;
     for (const m of messages) {
       if (m?.method === 'tools/call') log(`mcp tools/call ${JSON.stringify(String(m.params?.name ?? '').slice(0, 64))}`);
-      const a = await handleRpc(m, lang, { ...mcpContext, waitMs: Math.max(0, until - Date.now()) });
+      const a = await handleRpc(m, lang, { ...mcpContext, ...(withToken ? {} : { access }), waitMs: Math.max(0, until - Date.now()) });
       if (a !== undefined) answers.push(a);
     }
     if (answers.length === 0) {
@@ -285,7 +347,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     const auth = req.headers.authorization;
     if (url.pathname === '/mcp') {
       if (auth !== undefined && !sameToken(auth, `Bearer ${token}`)) throw new HttpError(401, 'the token is wrong');
-      return handleMcp(req, res);
+      return handleMcp(req, res, auth !== undefined);
     }
     if (auth === undefined) {
       if (cfg.auth !== 'transition' || tokenAlways(url.pathname)) throw new HttpError(401, 'a token is required');
@@ -296,9 +358,14 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     if (req.method === 'POST' && url.pathname === '/translate') {
       const body = await readJson(req);
       if (typeof body.text !== 'string') return send(res, 400, { error: 'text is required' });
+      if (auth !== undefined) learnFolder(body);
       const session = typeof body.session === 'string' ? body.session : '';
       const purpose: Purpose = body.kind === 'document' ? (session === DOCUMENT_SESSION ? 'document' : 'other') : session !== '' ? 'chat' : 'other';
+      // A caller that goes away needs no translation any more.
+      const gone = new AbortController();
+      res.once('close', () => res.writableFinished || gone.abort(new Error('the caller went away')));
       const r = await engine.translate({
+        signal: gone.signal,
         text: body.text,
         before: body.kind === 'document' && typeof body.before === 'string' ? body.before : undefined,
         purpose,
@@ -318,6 +385,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       const body = await readJson(req);
       const items = body.items;
       if (!Array.isArray(items) || !items.every((s) => typeof s === 'string')) return send(res, 400, { error: 'items must be a list of strings' });
+      if (auth !== undefined) learnFolder(body);
       if (items.length > MAX_ITEMS) return send(res, 400, { error: `at most ${MAX_ITEMS} items` });
       // Text that must not be stored must not leave this PC either.
       if (body.store === false && backend.remote) return send(res, 400, { error: 'store-false-remote' });
@@ -336,6 +404,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     if (req.method === 'POST' && url.pathname === '/prefetch') {
       const body = await readJson(req);
       if (typeof body.text !== 'string') return send(res, 400, { error: 'text is required' });
+      if (auth !== undefined) learnFolder(body);
       const r = engine.prefetch({
         text: body.text,
         purpose: typeof body.session === 'string' && body.session !== '' ? 'chat' : 'other',
@@ -392,6 +461,31 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       log(`cache cleared: ${r.translations} translations, ${r.failures} failed checks, ${records} recent records${store.clearPending ? '; another program reads the database, the file is cleaned later' : ''}`);
       return send(res, 200, { ok: true, ...r });
     }
+    if (req.method === 'GET' && url.pathname === '/documents') return send(res, 200, { running: documentRuns(), ...access.state() });
+    if (req.method === 'POST' && url.pathname.startsWith('/documents/')) {
+      const body = await readJson(req);
+      const local = (v: unknown): v is string => typeof v === 'string' && v.length <= 4096 && localPath(v);
+      switch (url.pathname) {
+        case '/documents/expect':
+          if (!local(body?.path)) return send(res, 400, { error: 'path must be an absolute local path' });
+          access.expect(body.path);
+          return send(res, 200, { ok: true });
+        case '/documents/folder':
+          // One folder, or all workspaces of Orca.
+          for (const f of Array.isArray(body?.folders) ? body.folders.slice(0, 500) : [body?.folder]) {
+            if (local(f)) access.learn(f);
+            else if (!Array.isArray(body?.folders)) return send(res, 400, { error: 'folder must be an absolute local path' });
+          }
+          return send(res, 200, { ok: true });
+        case '/documents/allow':
+          return send(res, 200, { result: access.approve(body?.id) });
+        case '/documents/remove':
+          return send(res, 200, { result: access.revoke(body?.path) });
+        case '/documents/cancel':
+          if (typeof body?.id !== 'string') return send(res, 400, { error: 'id is required' });
+          return send(res, 200, { result: cancelDocuments(body.id) > 0 ? 'ok' : 'unknown' });
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/owner') {
       const body = await readJson(req);
       if (!Number.isInteger(body.pid) || body.pid <= 0) return send(res, 400, { error: 'pid is required' });
@@ -426,6 +520,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       await handle(req, res, url);
     } catch (e) {
       if (e instanceof HttpError) {
+        // A body that was not read to its end leaves the connection unusable for the next request.
+        if (!req.complete) res.shouldKeepAlive = false;
         if (!res.headersSent) send(res, e.code, { error: e.message });
         if (e.code === 401 || e.code === 403) log(`refused ${req.method} ${url.pathname}: ${e.message}`);
         return;
@@ -441,6 +537,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
    */
   let trimmedAt = 0;
   const upkeep = () => {
+    access.upkeep();
     try {
       if (store.clearPending && store.finishClear()) log('cleared text removed from the database file');
       if (store.puts >= 500 || Date.now() - trimmedAt > 24 * 60 * 60_000) {
@@ -474,6 +571,10 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       clearInterval(idleCheck);
       shadow?.stop();
       if (!keepModel) backend.stopSync();
+      // A permission that the user took back must not return with the next core.
+      access.upkeep();
+      // Before the token goes: `core.json` never names a port for which no token exists.
+      clearRunning(cfg.dataDir, port);
       try {
         if (readFileSync(tokenFile, 'utf8') === token) rmSync(tokenFile, { force: true });
       } catch {
@@ -486,6 +587,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       } catch {
         // Already closed.
       }
+      unlock();
       opts.onExit?.(0);
     },
   };
@@ -510,6 +612,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       const tmp = `${tokenFile}.${process.pid}.tmp`;
       writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, tokenFile);
+      writeRunning(cfg.dataDir, { port, pid: process.pid }, log);
       log(`core ${VERSION} listening on 127.0.0.1:${port}, pid ${process.pid}, auth ${cfg.auth}${opts.ownerPid ? `, owner ${opts.ownerPid}` : ''}`);
       // Only the core that owns the port changes the store.
       upkeep();

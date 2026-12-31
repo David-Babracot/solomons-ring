@@ -20,6 +20,13 @@ const RANGE_SCALE = new RegExp(`^\\s*(?:to|and|or|[-–—~〜])\\s*[$€£¥]?\
 const NOT_PROSE = /`[^`\n]+`|\]\([^)\s]*\)|https?:\/\/[^\s)>]+/g;
 const NUMBER = /\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)*/g;
 
+/** A minus sign that belongs to a number: "-5.3", not the one of "3-5", "2026-12-31" or "- 5". */
+const MINUS = /(?:^|[\s(\[:=,/~〜*])[-−‐]([$€£¥]?)$/;
+/** The ways to write a number below zero, or a loss, without a minus sign. */
+const BELOW_ZERO_BEFORE = /(?:マイナス|負の?|氷点下|零下|(?:赤字|損失|不足|減少|下落)(?:額|幅)?(?:は|が|の|：|:)?|minus|moins|menos|meno|negative?[rns]?)[\s約]*$/i;
+/** After the number and its unit: 「5円不足」, 「5%減」, 「12まで下がりました」. */
+const BELOW_ZERO_AFTER = /^\s*[^\s\d、。，；;,.!?！？ぁ-ゖ]{0,6}?(?:(?:も|ほど|に|まで|だけ|ポイント)?(?:減|低下|下落|下が|下回|不足|足りな|の?赤字|の?損失|の?マイナス))/;
+
 /** Full-width digits as ASCII digits; the text keeps its length. */
 const halfWidth = (text: string) => text.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
 
@@ -27,9 +34,10 @@ const halfWidth = (text: string) => text.replace(/[０-９．，]/g, (c) => Stri
  * The numbers of an English text that its translation must hold. `value`: without the commas
  * between thousands. Left out: numbers from 10,000 and numbers with a scale word (they may become
  * 「18万4000」), ordinals ("1st" may become 「最初」), and digits of names ("v2", "utf-8", ".5").
+ * A number below zero holds its sign as "-" (core 0.20.1).
  */
 function numbersOf(text: string): Array<{ index: number; length: number; value: string }> {
-  const t = halfWidth(text).replace(NOT_PROSE, (s) => ' '.repeat(s.length));
+  const t = halfWidth(text).replace(NOT_PROSE, (s) => '\u0007'.repeat(s.length));
   const out: Array<{ index: number; length: number; value: string }> = [];
   for (const m of t.matchAll(NUMBER)) {
     const before = t.slice(Math.max(0, m.index - 2), m.index);
@@ -41,7 +49,10 @@ function numbersOf(text: string): Array<{ index: number; length: number; value: 
     if (!/\..*\./.test(value) && Number(value) >= 10000) continue;
     // "09:00" may become 「9時」.
     if (value === '00' && before.endsWith(':')) continue;
-    out.push({ index: m.index, length: m[0].length, value });
+    // "-5.30" and "-$5.30": the sign, with the currency mark between them.
+    const minus = MINUS.exec(t.slice(Math.max(0, m.index - 3), m.index));
+    const sign = minus ? 1 + minus[1].length : 0;
+    out.push({ index: m.index - sign, length: m[0].length + sign, value: sign ? `-${value}` : value });
   }
   return out;
 }
@@ -59,6 +70,16 @@ function writtenAs(value: string): RegExp {
   return new RegExp(`(?<![\\d.])0*${grouped}${tail}${end}`);
 }
 
+/** A sign directly before this number, or a word for it near the number. */
+function saysBelowZero(text: string, number: RegExp): boolean {
+  for (const m of text.matchAll(new RegExp(number.source, 'g'))) {
+    const end = m.index + m[0].length;
+    const before = text.slice(Math.max(0, m.index - 16), m.index);
+    if (/[-−‐–▲△]\s?[$€£¥]?\s?$/.test(before) || BELOW_ZERO_BEFORE.test(before.replace(/[$€£¥]\s?$/, '')) || BELOW_ZERO_AFTER.test(text.slice(end, end + 16))) return true;
+  }
+  return false;
+}
+
 /**
  * Numbers of the English text that the translation does not hold as whole numbers (core 0.20.0):
  * "5.3" is not in 「15.3秒」 or 「6.3秒」. Each language may write them in its own way ("5,3").
@@ -66,7 +87,12 @@ function writtenAs(value: string): RegExp {
 export function missingNumbers(src: string, out: string): string[] {
   const result = halfWidth(out);
   return numbersOf(src)
-    .filter((n) => !writtenAs(n.value).test(result))
+    .filter((n) => {
+      if (!n.value.startsWith('-')) return !writtenAs(n.value).test(result);
+      const number = writtenAs(n.value.slice(1));
+      if (!number.test(result)) return true;
+      return !saysBelowZero(result.replaceAll('－', '-'), number);
+    })
     .map((n) => n.value);
 }
 

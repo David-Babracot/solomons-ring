@@ -1,6 +1,6 @@
 [package]
 name = "solomons-ring-relay"
-version = "0.9.1"
+version = "0.10.0"
 edition = "2024"
 description = "Solomon's Ring relay: sits in Orca's Claude 'Command' setting and replaces the text of each final reply with a translation from the core service."
 

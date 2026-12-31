@@ -44,7 +44,7 @@ import {
   update,
   type PanelContext,
 } from 'orca';
-import type { CheckFinding, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
+import type { CheckFinding, DocumentAnswer, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
 import { CheckFollower, EMPTY_VIEW, type CheckView } from './check-view.ts';
 import { orcaLabels } from './orca-labels.ts';
 import { PERIODS, tokenRows, type Period } from './token-view.ts';
@@ -327,8 +327,8 @@ function RestartButton({ variant = 'outline' }: { variant?: 'solid' | 'outline' 
         act('restart', async () => {
           const next = await ask<PanelState>('sr.restart', null, 60_000);
           showState(next);
-          if (next.core.kind === 'ready') flash('restart', t('help.done'));
-          else flash('restart', t('check.core.failed', { reason: next.core.reason ?? '?' }), 'danger');
+          if (next.core.kind === 'ready' && !next.core.note) flash('restart', t('help.done'));
+          else flash('restart', next.core.note ?? t('check.core.failed', { reason: next.core.reason ?? '?' }), 'danger');
         })
       }
     >
@@ -345,7 +345,7 @@ function StatusTab({ s }: { s: PanelState }) {
   const f = factsOf(s);
   const b = s.backend;
   const claude = s.relay.claude;
-  const flip = (change: { paused?: boolean; fold?: boolean }) => act('switch', async () => showState(await ask<PanelState>('sr.switch', change)));
+  const flip = (change: { paused?: boolean; fold?: boolean; autoDocuments?: boolean }) => act('switch', async () => showState(await ask<PanelState>('sr.switch', change)));
   const stateText = (v: string) => {
     const k = `state.${v}`;
     const out = t(k);
@@ -368,6 +368,7 @@ function StatusTab({ s }: { s: PanelState }) {
       <Box border radius="md" padding="md" gap="md">
         <Switch label={t('switch.paused')} checked={s.switches.paused} onChange={(v) => void flip({ paused: v })} />
         <Switch label={t('switch.fold')} checked={s.switches.fold} onChange={(v) => void flip({ fold: v })} />
+        <Switch label={t('switch.autoDocuments')} checked={s.switches.autoDocuments} onChange={(v) => void flip({ autoDocuments: v })} />
         <Row>
           <Button size="sm" variant="outline" icon="search" onPress={() => check.open()}>
             {t('tcheck.open')}
@@ -828,6 +829,58 @@ function TokenSection({ s }: { s: PanelState }) {
   );
 }
 
+/** The document tool (core 0.21.0): runs to stop, refused documents to allow, permissions to take back. */
+function DocumentSection({ s }: { s: PanelState }) {
+  const d = s.documents;
+  const send = (input: { cancel?: string; allow?: string; remove?: string }) =>
+    act('documents', async () => {
+      const r = await ask<DocumentAnswer>('sr.documents', input);
+      showState(r.state);
+      if (r.problem) flash('documents', t(`docs.problem.${r.problem}`), 'danger');
+    });
+  const button = (label: string, input: { cancel?: string; allow?: string; remove?: string }) => (
+    <Row>
+      <Button size="sm" variant="outline" disabled={read(busy) !== null} onPress={() => void send(input)}>
+        {label}
+      </Button>
+    </Row>
+  );
+  return (
+    <Section title={t('docs.title')} note={t('docs.note')}>
+      {!d ? (
+        <Text size="sm" muted>{t('docs.unavailable')}</Text>
+      ) : (
+        <Stack gap="sm">
+          {d.wrongPort !== null ? <Text size="sm" tone="warning">{t('docs.wrongPort', { port: d.wrongPort })}</Text> : null}
+          {d.unsaved ? <Text size="sm" tone="warning">{t('docs.problem.not-saved')}</Text> : null}
+          {d.running.length === 0 ? <Text size="sm" muted>{t('docs.none')}</Text> : null}
+          {d.running.map((r) => (
+            <Stack key={r.id} gap="xs">
+              <Text size="sm">{r.name}</Text>
+              <Text size="xs" muted>{r.running ? t('docs.running', { done: r.done, total: r.total }) : t('docs.waiting')}</Text>
+              {button(t('docs.cancel'), { cancel: r.id })}
+            </Stack>
+          ))}
+          {d.blocked.map((b) => (
+            <Stack key={b.id} gap="xs">
+              <Text size="sm">{t('docs.blocked', { name: b.name })}</Text>
+              <Text size="xs" muted>{b.folder}</Text>
+              {button(t(b.scope === 'folder' ? 'docs.allow.folder' : 'docs.allow.file'), { allow: b.id })}
+            </Stack>
+          ))}
+          {d.approved.map((p) => (
+            <Stack key={p} gap="xs">
+              <Text size="xs" muted>{t('docs.approved', { path: p })}</Text>
+              {button(t('docs.remove'), { remove: p })}
+            </Stack>
+          ))}
+        </Stack>
+      )}
+      <Notice at="documents" />
+    </Section>
+  );
+}
+
 function ManageTab({ s }: { s: PanelState }) {
   const labels = orcaLabels(env.locale);
   const st = read(strings);
@@ -866,6 +919,10 @@ function ManageTab({ s }: { s: PanelState }) {
           <Link href={REPORT_URL}>{t('manage.report')}</Link>
         </Text>
       </Section>
+
+      <Separator />
+
+      <DocumentSection s={s} />
 
       <Separator />
 

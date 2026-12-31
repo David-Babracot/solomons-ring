@@ -25,7 +25,7 @@
 // never sees half a file and a failed run leaves the old file as it was.
 
 import { createHash } from 'node:crypto';
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, existsSync, fstatSync, lstatSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { basename, dirname, resolve } from 'node:path';
 import type { LanguageProfile } from './languages/profile.ts';
 import { parse, textAfter } from './markdown.ts';
@@ -60,7 +60,7 @@ function writeAtomic(path: string, text: string): void {
 }
 
 /** `before`: the end of the English text before the chunk, for reference (core 0.20.0). */
-export type ChunkTranslator = (text: string, cwd: string, before: string) => Promise<{ text: string; status: string }>;
+export type ChunkTranslator = (text: string, cwd: string, before: string, signal?: AbortSignal) => Promise<{ text: string; status: string }>;
 
 export interface DocResult {
   source: string;
@@ -72,8 +72,6 @@ export interface DocResult {
   untranslatedMarks: number;
   /** Chunks that stayed English as a whole, without a mark: the translator gave nothing. */
   failed: number;
-  /** The English document changed while the tool ran: the copy is of the text before. */
-  sourceChanged: boolean;
   status: string;
 }
 
@@ -109,9 +107,43 @@ export function chunkHash(chunk: string): string {
   return createHash('sha256').update(chunk.trim()).digest('hex').slice(0, 12);
 }
 
+const startsWithFence = (chunk: string): boolean => FENCE.test(chunk.split('\n')[0]);
+
+/** Text after the end of the fenced code that the chunk starts with, without a blank line between them. */
+function textAfterFence(chunk: string): boolean {
+  const lines = chunk.split('\n');
+  const open = FENCE.exec(lines[0])?.[1];
+  if (!open) return false;
+  const end = lines.findIndex((l, i) => i > 0 && l.trim()[0] === open[0] && FENCE.exec(l)?.[1] === l.trim() && l.trim().length >= open.length);
+  return end >= 0 && end < lines.length - 1;
+}
+
 /** Chunks that PLaMo never needs: fenced code and HTML-only chunks are copied as they are. */
 function copyAsIs(chunk: string): boolean {
-  return FENCE.test(chunk.split('\n')[0]) || /^\s*<[^>]+>\s*$/.test(chunk);
+  return (startsWithFence(chunk) && !textAfterFence(chunk)) || /^\s*<[^>]+>\s*$/.test(chunk);
+}
+
+/** Whether a further chunk after this one stays a chunk of its own: no fence is left open. */
+const isClosed = (text: string): boolean => chunks(`${text}\n\nx`).length === chunks(text).length + 1;
+
+/** Larger files are refused: a document of this size would keep the translator busy for hours. */
+const MAX_SOURCE_BYTES = 5 * 1024 * 1024;
+
+/** Reads the file that `verify` has allowed: the opened file is the one that lies at the path. */
+function readVerified(path: string, verify: (() => void) | undefined): string {
+  // Never waits, also when the path has become a pipe.
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    // First the permission, then anything that tells about the file.
+    verify?.();
+    const [open, now] = [fstatSync(fd, { bigint: true }), statSync(path, { bigint: true })];
+    if (!open.isFile()) throw new Error(`${basename(path)} is not a file`);
+    if (open.size > MAX_SOURCE_BYTES) throw new Error(`${basename(path)} is larger than ${MAX_SOURCE_BYTES / 1024 / 1024} MB: split it`);
+    if (open.ino !== now.ino || open.dev !== now.dev) throw new Error(`${basename(path)} was replaced while it was read; run the tool again`);
+    return readFileSync(fd, 'utf8');
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export function outputPathFor(source: string, code: string): string {
@@ -156,15 +188,14 @@ export function matchChunks(old: string[], now: string[]): Array<number | undefi
   return match;
 }
 
-/** Larger files are refused: a document of this size would keep the translator busy for hours. */
-const MAX_SOURCE_BYTES = 5 * 1024 * 1024;
-
 /**
  * A translation as one chunk: a blank line that the translator added would make two chunks, and the
  * next run would refuse the file. Blank lines inside fenced code stay.
  */
-function asOneChunk(text: string): string {
-  return chunks(text).join('\n');
+function asOneChunk(text: string, mayStayOpen: boolean): string {
+  const one = chunks(text).join('\n');
+  // Code that the translator opened and did not close would take in the rest of the document.
+  return (mayStayOpen || isClosed(one)) && chunks(one).length === 1 ? one : '';
 }
 
 /** The old text with the lines that hold the mark taken from the new translation, when both have the same lines. */
@@ -174,12 +205,28 @@ function withNewLines(old: string, fresh: string, hasMark: (line: string) => boo
   return a.length === b.length ? a.map((l, i) => (hasMark(l) ? b[i] : l)).join('\n') : old;
 }
 
+/** The result, or the reason of the signal as soon as it aborts (a running chunk then ends unseen). */
+function orAborted<T>(work: Promise<T>, signal: AbortSignal | undefined): Promise<T> {
+  if (!signal) return work;
+  return new Promise((done, failed) => {
+    const stop = () => failed(signal.reason);
+    signal.addEventListener('abort', stop, { once: true });
+    work.then(done, failed).finally(() => signal.removeEventListener('abort', stop));
+  });
+}
+
+const MAX_AGAIN = 3;
+
 export async function translateDocument(
   sourcePath: string,
   translate: ChunkTranslator,
   lang: DocLanguage,
-  /** keepForeign: never overwrite a file without this tool's first line, even with force (HTTP). */
-  opts: { out?: string; force?: boolean; keepForeign?: boolean; onProgress?: (done: number, total: number) => void } = {},
+  /**
+   * keepForeign: never overwrite a file without this tool's first line, even with force (HTTP).
+   * again, done: only for the tool itself, when the document changed during the run.
+   * verify: throws when the source path may not be used (any more); asked before reading and writing.
+   */
+  opts: { out?: string; force?: boolean; keepForeign?: boolean; onProgress?: (done: number, total: number) => void; signal?: AbortSignal; verify?: () => void; again?: number; done?: Map<string, { text: string; status: string }> } = {},
 ): Promise<DocResult> {
   const source = resolve(sourcePath);
   if (new RegExp(`\\.${escapeRe(lang.code)}\\.[^.]+$`, 'i').test(source)) throw new Error(`${basename(source)} is already a ${lang.name} copy`);
@@ -188,8 +235,9 @@ export async function translateDocument(
   // The core puts the mark in front of an English block; a document may also mention the mark.
   const markRe = new RegExp(`${escapeRe(lang.untranslatedMark)}(?=[A-Za-z0-9*_\`"'(\\[])`, 'g');
   const hasMark = (text: string) => (text.match(markRe) ?? []).length > 0;
-  if (statSync(source).size > MAX_SOURCE_BYTES) throw new Error(`${basename(source)} is larger than ${MAX_SOURCE_BYTES / 1024 / 1024} MB: split it`);
-  const english = readFileSync(source, 'utf8');
+  const english = readVerified(source, opts.verify);
+  // With a check of the path, the copy must be a file of its own: a link would lead to another text.
+  if (opts.verify && lstatSync(output, { throwIfNoEntry: false })?.isSymbolicLink()) throw new Error(`${basename(output)} is a link; remove it first`);
   const en = chunks(english);
   const hashes = en.map(chunkHash);
 
@@ -225,20 +273,23 @@ export async function translateDocument(
 
   const cwd = dirname(source);
   const parts: string[] = [];
-  const r: DocResult = { source, output, chunks: en.length, reused: 0, translated: 0, copied: 0, untranslatedMarks: 0, failed: 0, sourceChanged: false, status: 'ok' };
+  const r: DocResult = { source, output, chunks: en.length, reused: 0, translated: 0, copied: 0, untranslatedMarks: 0, failed: 0, status: 'ok' };
   const failed: boolean[] = [];
   const match = matchChunks(known.map((k) => k.hash), hashes);
   // A further copy of a chunk gets the known text only when there is one text to choose from.
   const texts = new Map<string, (typeof known)[number] | undefined>();
   for (const k of known) texts.set(k.hash, !texts.has(k.hash) || texts.get(k.hash)?.text === k.text ? k : undefined);
+  const done = opts.done ?? new Map<string, { text: string; status: string }>();
   let before = '';
   for (let i = 0; i < en.length; i++) {
+    opts.signal?.throwIfAborted();
     opts.onProgress?.(i, en.length);
     const chunk = en[i];
     const at = match[i];
     const old = at === undefined ? texts.get(hashes[i]) : known[at];
     // A failed chunk that nobody has corrected since is translated again.
-    const retry = old !== undefined && old.failed && (old.text.trim() === chunk.trim() || hasMark(old.text));
+    // So is text behind code that older cores copied (core 0.21.0).
+    const retry = old !== undefined && (old.failed || textAfterFence(chunk)) && (old.text.trim() === chunk.trim() || hasMark(old.text));
     if (old !== undefined && !retry) {
       parts.push(old.text);
       failed.push(false);
@@ -248,8 +299,10 @@ export async function translateDocument(
       failed.push(false);
       r.copied++;
     } else {
-      const t = await translate(chunk, cwd, before);
-      const fresh = t.status === 'ok' || t.status === 'partial' ? asOneChunk(t.text) : '';
+      // A run that starts again for a changed document keeps what it has translated already.
+      const t = opts.done?.get(chunk) ?? (await orAborted(translate(chunk, cwd, before, opts.signal), opts.signal));
+      done.set(chunk, t);
+      const fresh = t.status === 'ok' || t.status === 'partial' ? asOneChunk(t.text, !isClosed(chunk)) : '';
       let text = fresh || chunk;
       // Some lines of the old text are translated, perhaps corrected by hand: only the lines with
       // the mark are replaced.
@@ -264,11 +317,22 @@ export async function translateDocument(
     if (!copyAsIs(chunk)) before = textAfter(parse(chunk, lang.labelPunct), (s) => lang.isMostlyTarget(s), before);
     r.untranslatedMarks += (parts[parts.length - 1].match(markRe) ?? []).length;
   }
-  r.sourceChanged = !existsSync(source) || readFileSync(source, 'utf8') !== english;
-  if (r.sourceChanged) r.status = 'partial';
+  opts.signal?.throwIfAborted();
+  // Never a copy of a text that is no longer there: the run starts again with the new one.
+  if (readVerified(source, opts.verify) !== english) {
+    const again = (opts.again ?? 0) + 1;
+    if (again > MAX_AGAIN) throw new Error(`${basename(source)} changed again and again while it was translated, so nothing was written; run the tool when it is finished`);
+    return translateDocument(sourcePath, translate, lang, { ...opts, again, done });
+  }
   if (readOutput() !== atStart) {
     throw new Error(`${basename(output)} was changed while the document was translated, so it was not overwritten; run the tool again (the finished translations are stored)`);
   }
+  // The next run finds the chunks by their number: a file that reads otherwise is never written.
+  const open = parts.findIndex((p, i) => i < parts.length - 1 && !isClosed(p));
+  if (open >= 0 || chunks(parts.join('\n\n')).length !== parts.length) {
+    throw new Error(`${basename(output)} was not written: ${open >= 0 ? `part ${open + 1} of the translation leaves a code block open` : 'its parts do not match the English document'}; correct the code block in it, or use force`);
+  }
+  opts.verify?.();
   const marker = `<!-- solomons-ring: from ${basename(source)}; lang: ${lang.code}; chunks: ${hashes.map((h, i) => (failed[i] ? `!${h}` : h)).join(',')} -->`;
   writeAtomic(output, `${marker}\n${parts.join('\n\n')}\n`);
   return r;
@@ -279,7 +343,6 @@ export function summary(r: DocResult, lang: DocLanguage): string {
     `${basename(r.output)}: ${r.chunks} chunks, ${r.translated} translated, ${r.reused} kept from the last run, ${r.copied} copied (code)` +
     (r.untranslatedMarks ? `; ${r.untranslatedMarks} block(s) stayed English with the mark ${lang.untranslatedMark.trim()} — correct them by hand or ask again` : '') +
     (r.failed ? `; ${r.failed} chunk(s) were NOT translated and stayed English: run the tool again` : '') +
-    (r.sourceChanged ? '; the English document changed during the run: run the tool again' : '') +
     '.'
   );
 }

@@ -36,14 +36,19 @@ const SMALL_WORD_ANYWHERE = new RegExp(SMALL_WORD);
  * 'For 大阪支店'. Not when a Japanese particle follows: 'Sign in の手順' is Japanese.
  */
 const ENGLISH_START = new RegExp(
-  `^(?:[^぀-ヿ㐀-䶿一-鿿「『“"]*${SMALL_WORD}|(?:For|From|In|At|On|By|With|To|Of|Per|Between|Under))\\s*[(（「『]?(?![のをにがはでとへも](?![ぁ-ゖ]))[぀-ヿ㐀-䶿一-鿿]`,
+  `^(?:[^぀-ヿ㐀-䶿一-鿿「『“"]*${SMALL_WORD}|(?:For|From|In|At|On|By|With|To|Of|Per|Between|Under))\\s*[(（「『]?(?![のをにがはでとへも](?:(?![ぁ-ゖ])|あと|あいだ|とき|ため|ほう|よう|まま|たび|こと|もの|うち|ところ))(?!(?:して|する|した|され|でき|しな|しま|せず))[぀-ヿ㐀-䶿一-鿿]`,
 );
 /** English words, then a colon or a bracket: 'Unit: 万円', 'Branch Name: 大阪支店', 'Q1 Cost (万円)'. Not `GitHub:` or `macOS（…）`. */
 const ENGLISH_LABEL = /^(?:[A-Z]+\d*\s)?[A-Za-z][a-z]+(?: [A-Za-z][a-z]+)*\s*[:：(（]/;
 /** Names that often stand before a Japanese text: 「Claude: 設定画面」. */
-const PRODUCT = /^(?:Claude|Codex|Orca|Windows|Linux|Android|Chrome|Safari|Edge|Excel|Word|Teams|Slack|Notion|Docker|Google|Microsoft|Apple)(?![A-Za-z])/;
+const PRODUCT = /^(?:Python|Rust|Node|Java|JavaScript|TypeScript|Go|Swift|Kotlin|Ruby|Git|GitHub|GitLab|Gemini|ChatGPT|OpenAI|Anthropic|iPhone|iPad|Mac|Figma|Zoom|Discord|React|Vue|Xcode|Homebrew|Firefox|Obsidian|Electron|Bun|Claude|Codex|Orca|Windows|Linux|Android|Chrome|Safari|Edge|Excel|Word|Teams|Slack|Notion|Docker|Google|Microsoft|Apple)(?![A-Za-z])/;
+/** An English term as the beginning of a Japanese one: 「Out of Memory エラー」. */
+const TERM = /^[A-Za-z][\w ./'-]*[A-Za-z0-9]\s*(?:エラー|例外|警告|問題|攻撃|画面|設定|機能|モード|ボタン|処理|検索|方式|形式|テスト|ツール|状態|対応)(?:[（(].*[)）])?$/;
 /** Hiragana that a sentence has, not a name such as さくら支店. */
 const SENTENCE = /[をはがにでのとも]|です|ます|した|。/;
+
+/** A label without the marks for bold or italic text around it. */
+const plainLabel = (text: string) => text.replace(/\*\*/g, '').trim().replace(/^([*_])(.*)\1$/s, '$2').trim();
 
 /**
  * A short English heading, label or table cell with Japanese names or units in it: 'Sales of 北店
@@ -52,7 +57,7 @@ const SENTENCE = /[をはがにでのとも]|です|ます|した|。/;
  * an English phrase. A product name before a Japanese text is no English label.
  */
 function isEnglishLabel(text: string): boolean {
-  const t = text.replace(/\*\*/g, '').trim();
+  const t = plainLabel(text);
   if (ENGLISH_START.test(t)) return true;
   const label = ENGLISH_LABEL.exec(t);
   if (label && !PRODUCT.test(t) && !SENTENCE.test(t.slice(label[0].length))) return true;
@@ -65,6 +70,8 @@ export function isMostlyJapanese(text: string): boolean {
   const t = text.replace(/`[^`]*`/g, '');
   // Before core 0.15.0 such a sentence was skipped when its quotes were long, and it stayed
   // English without a mark.
+  const label = plainLabel(t);
+  if (TERM.test(label) && !ENGLISH_START.test(label)) return true;
   if (isEnglishFrame(t) || isEnglishLabel(t)) return false;
   const ja = t.match(JA_CHAR)?.length ?? 0;
   const latin = t.match(ASCII_WORD_CHAR)?.length ?? 0;

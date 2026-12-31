@@ -120,9 +120,9 @@ test('relay settings on macOS: its own paths and line ends; the copy can run', (
 
 test('plugin state: defaults, round trip, and a write only on change', () => {
   const dir = mkdtempSync(join(tmpdir(), 'sr-state-'));
-  assert.deepEqual(readPluginState(dir), { paused: false, fold: true, locale: 'en' });
-  writePluginState(dir, { paused: true, fold: true, locale: 'ja' });
-  assert.deepEqual(readPluginState(dir), { paused: true, fold: true, locale: 'ja' });
+  assert.deepEqual(readPluginState(dir), { paused: false, fold: true, autoDocuments: true, locale: 'en' });
+  writePluginState(dir, { paused: true, fold: true, autoDocuments: false, locale: 'ja' });
+  assert.deepEqual(readPluginState(dir), { paused: true, fold: true, autoDocuments: false, locale: 'ja' });
   const f = join(dir, 'x.txt');
   assert.equal(writeIfChanged(f, 'a'), true);
   assert.equal(writeIfChanged(f, 'a'), false);

@@ -11,6 +11,7 @@ shows paths, dates and numbers only, never text. Standard library only, no netwo
 import argparse
 import json
 import os
+import shutil
 import sqlite3
 import sys
 from datetime import date, datetime, time, timedelta
@@ -163,6 +164,29 @@ def build(pairs, failures, shadow: dict[int, dict], start: int | None, end: int 
     return out_pairs, out_failures, empty, empty_used
 
 
+def publish(partial: Path, target: Path) -> None:
+    """Gives the finished file its name and never overwrites a file that appeared meanwhile."""
+    if os.name == 'nt':
+        os.rename(partial, target)  # refuses an existing target
+        return
+    # On other systems rename overwrites; a new link refuses an existing name.
+    try:
+        os.link(partial, target)
+    except FileExistsError:
+        raise
+    except OSError:
+        # A file system without links (for example exFAT): a new file takes the name first.
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            # Also an error while the last part is written (at the end of `with`) removes the file.
+            with os.fdopen(fd, 'wb') as out, open(partial, 'rb') as done:
+                shutil.copyfileobj(done, out)
+        except BaseException:
+            os.unlink(target)
+            raise
+    os.unlink(partial)
+
+
 def write(target: Path, records: list[dict]) -> None:
     partial = partial_of(target)
     created = False
@@ -171,10 +195,7 @@ def write(target: Path, records: list[dict]) -> None:
             created = True
             for r in records:
                 f.write(json.dumps(r, ensure_ascii=False) + '\n')
-        # On Windows, rename never overwrites a file that appeared meanwhile.
-        if os.name != 'nt' and os.path.lexists(target):
-            raise FileExistsError(target)
-        os.rename(partial, target)
+        publish(partial, target)
         created = False
     except FileExistsError:
         raise Refused(f'the file appeared during the export, nothing was overwritten: {target}') from None
