@@ -47,6 +47,7 @@ import {
 import type { CheckFinding, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
 import { CheckFollower, EMPTY_VIEW, type CheckView } from './check-view.ts';
 import { orcaLabels } from './orca-labels.ts';
+import { PERIODS, tokenRows, type Period } from './token-view.ts';
 
 type Found = { name: string; baseUrl: string; models: string[] };
 
@@ -71,6 +72,8 @@ const apiKeyInput = atom('');
 const tab = atom<string | null>(null);
 /** The translation check (plugin 0.7.0): the recent replies, the chosen one, the job's state. */
 const checkView = atom<CheckView>(EMPTY_VIEW);
+/** The period of the section "Tokens". */
+const period = atom<Period>('today');
 
 const format = (text: string, vars: Record<string, string | number> = {}) =>
   text.replace(/\{(\w+)\}/g, (all, name: string) => (name in vars ? String(vars[name]) : all));
@@ -793,6 +796,38 @@ function Section({ title, note, children }: { title: string; note?: string; chil
   );
 }
 
+/** Tokens by purpose (core 0.20.0). No prices: they depend on the plan. */
+function TokenSection({ s }: { s: PanelState }) {
+  const p = read(period);
+  const n = (v: number) => v.toLocaleString(env.locale);
+  const view = s.tokens ? tokenRows(s.tokens, p) : null;
+  return (
+    <Section title={t('tokens.title')} note={t('tokens.note')}>
+      <Select label={t('tokens.period')} labelHidden value={p} options={PERIODS.map((v) => ({ value: v, label: t(`tokens.period.${v}`) }))} onChange={(v) => set(period, v as Period)} />
+      {!view ? (
+        <Text size="sm" muted>{t('tokens.unavailable')}</Text>
+      ) : view.rows.length === 0 ? (
+        <Text size="sm" muted>{t('tokens.none')}</Text>
+      ) : (
+        <Stack gap="sm">
+          {view.rows.map((r) => (
+            <Stack key={`${r.purpose}-${r.claude}`} gap="xs">
+              <Text size="sm">{t(r.claude ? 'tokens.purpose.claude' : `tokens.purpose.${r.purpose}`)}</Text>
+              <Text size="sm" muted>
+                {t('tokens.line', { input: n(r.in_tokens), output: n(r.out_tokens), calls: n(r.calls) })}
+                {r.cache_read + r.cache_write > 0 ? ` ${t('tokens.cache', { read: n(r.cache_read), write: n(r.cache_write) })}` : ''}
+              </Text>
+            </Stack>
+          ))}
+          <Text size="sm">{t('tokens.total', { input: n(view.total.input), output: n(view.total.output), calls: n(view.total.calls) })}</Text>
+          {view.uncounted > 0 ? <Text size="xs" muted>{t('tokens.uncounted', { calls: n(view.uncounted) })}</Text> : null}
+        </Stack>
+      )}
+      {view && view.rateLimited > 0 ? <Text size="xs" muted>{t('tokens.rateLimited', { count: n(view.rateLimited) })}</Text> : null}
+    </Section>
+  );
+}
+
 function ManageTab({ s }: { s: PanelState }) {
   const labels = orcaLabels(env.locale);
   const st = read(strings);
@@ -831,6 +866,10 @@ function ManageTab({ s }: { s: PanelState }) {
           <Link href={REPORT_URL}>{t('manage.report')}</Link>
         </Text>
       </Section>
+
+      <Separator />
+
+      <TokenSection s={s} />
 
       <Separator />
 

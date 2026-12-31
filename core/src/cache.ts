@@ -49,6 +49,41 @@ export interface RequestStats {
   status: string;
 }
 
+/** What a call of the translator or of Claude was for (core 0.20.0). */
+export type Purpose = 'chat' | 'question' | 'document' | 'check' | 'other';
+
+export interface TokenUse {
+  purpose: Purpose;
+  /** The translator (`type/model`) or `claude-code/<model>`; never a server address. */
+  engine: string;
+  /** Undefined: the server told no numbers. */
+  inTokens?: number;
+  outTokens?: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
+/** Tokens of one purpose; `unknown`: counted by a core before 0.20.0. */
+export interface PurposeTotals {
+  purpose: Purpose | 'unknown';
+  /** True: Claude (a translation check); false: the translator. */
+  claude: boolean;
+  calls: number;
+  in_tokens: number;
+  out_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  uncounted: number;
+}
+
+export interface TokenSummary {
+  today: PurposeTotals[];
+  last_7_days: PurposeTotals[];
+  last_30_days: PurposeTotals[];
+}
+
+const CLAUDE_ENGINE = 'claude-code/';
+
 export interface UsageTotals {
   /** Days with at least one call. */
   days: number;
@@ -60,14 +95,21 @@ export interface UsageTotals {
 
 /** YYYY-MM-DD in local time. */
 const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+/** The first of the last `days` local days, today included. */
+const firstDay = (now: Date, days: number) => localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1));
 
 export class Store {
   private db: DatabaseSync;
+  /** New translations since the last `trim`; the core looks at it (core 0.20.0). */
+  puts = 0;
+  /** After `clear`: cleared text may still be in the write-ahead log, because another program was reading. */
+  clearPending = false;
 
   constructor(dataDir: string, file = 'core.sqlite') {
     if (dataDir !== ':memory:') mkdirSync(dataDir, { recursive: true });
     this.db = new DatabaseSync(dataDir === ':memory:' ? ':memory:' : join(dataDir, file));
     this.db.exec(`
+      PRAGMA busy_timeout = 5000;
       PRAGMA journal_mode = WAL;
       CREATE TABLE IF NOT EXISTS translation (
         key TEXT PRIMARY KEY, out TEXT NOT NULL, soft TEXT NOT NULL,
@@ -81,6 +123,10 @@ export class Store {
       CREATE TABLE IF NOT EXISTS usage (
         day TEXT NOT NULL, backend TEXT NOT NULL, calls INTEGER NOT NULL, in_tokens INTEGER NOT NULL,
         out_tokens INTEGER NOT NULL, uncounted INTEGER NOT NULL, PRIMARY KEY (day, backend));
+      CREATE TABLE IF NOT EXISTS token_use (
+        day TEXT NOT NULL, purpose TEXT NOT NULL, engine TEXT NOT NULL, calls INTEGER NOT NULL,
+        in_tokens INTEGER NOT NULL, out_tokens INTEGER NOT NULL, cache_read INTEGER NOT NULL,
+        cache_write INTEGER NOT NULL, uncounted INTEGER NOT NULL, PRIMARY KEY (day, purpose, engine));
       CREATE TABLE IF NOT EXISTS event (
         day TEXT NOT NULL, kind TEXT NOT NULL, n INTEGER NOT NULL, PRIMARY KEY (day, kind));
       CREATE TABLE IF NOT EXISTS shadow (
@@ -117,6 +163,7 @@ export class Store {
 
   put(key: string, out: string, soft: string[], src?: string, meta?: TranslationMeta): void {
     const now = Date.now();
+    this.puts++;
     this.db
       .prepare('INSERT OR REPLACE INTO translation (key, out, soft, created, used, hits, src, meta) VALUES (?, ?, ?, ?, ?, 0, ?, ?)')
       .run(key, out, JSON.stringify(soft), now, now, src ?? null, meta ? JSON.stringify(meta) : null);
@@ -171,33 +218,55 @@ export class Store {
   }
 
   /**
-   * Counts one call of the translator (core 0.16.3), so that the cost of a cloud service can be
-   * estimated. Every finished call counts, also one whose result a check refused; a cancelled one
-   * does not. `uncounted`: calls for which the server told no token numbers.
+   * Counts one call (core 0.16.3; by purpose since 0.20.0), so that the cost of a cloud service can
+   * be estimated. Every finished call counts, also one whose result a check refused; a cancelled
+   * one does not. `uncounted`: calls for which the server told no token numbers.
+   *
+   * The table `usage` of older cores stays as it is and is only read: an older core still finds it,
+   * and nothing is counted twice, because each core writes to one table only.
    */
-  usage(backend: string, inTokens: number | undefined, outTokens: number | undefined, at = new Date()): void {
-    const ok = Number.isFinite(inTokens) && Number.isFinite(outTokens);
+  tokens(u: TokenUse, at = new Date()): void {
+    const ok = Number.isFinite(u.inTokens) && Number.isFinite(u.outTokens);
+    const n = (v: number | undefined) => (ok && Number.isFinite(v) ? v! : 0);
     this.db
       .prepare(
-        `INSERT INTO usage VALUES (?, ?, 1, ?, ?, ?) ON CONFLICT (day, backend) DO UPDATE SET calls = calls + 1,
-           in_tokens = in_tokens + excluded.in_tokens, out_tokens = out_tokens + excluded.out_tokens, uncounted = uncounted + excluded.uncounted`,
+        `INSERT INTO token_use VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?) ON CONFLICT (day, purpose, engine) DO UPDATE SET calls = calls + 1,
+           in_tokens = in_tokens + excluded.in_tokens, out_tokens = out_tokens + excluded.out_tokens,
+           cache_read = cache_read + excluded.cache_read, cache_write = cache_write + excluded.cache_write, uncounted = uncounted + excluded.uncounted`,
       )
-      .run(localDay(at), backend, ok ? inTokens! : 0, ok ? outTokens! : 0, ok ? 0 : 1);
+      .run(localDay(at), u.purpose, u.engine, n(u.inTokens), n(u.outTokens), n(u.cacheRead), n(u.cacheWrite), ok ? 0 : 1);
   }
 
-  /** Token numbers of today and of the last 30 days (local days, today included). */
+  /** Token numbers of the translator (not of Claude), today and in the last 30 days (local days, today included). */
   usageSummary(now = new Date()): { today: UsageTotals; last_30_days: UsageTotals } {
-    const since = (days: number) => {
-      const from = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1));
-      return this.db
+    const since = (days: number) =>
+      this.db
         .prepare(
           `SELECT COUNT(DISTINCT day) AS days, COALESCE(SUM(calls), 0) AS calls, COALESCE(SUM(in_tokens), 0) AS in_tokens,
                   COALESCE(SUM(out_tokens), 0) AS out_tokens, COALESCE(SUM(uncounted), 0) AS uncounted
-             FROM usage WHERE day >= ?`,
+             FROM (SELECT day, calls, in_tokens, out_tokens, uncounted FROM usage
+                   UNION ALL SELECT day, calls, in_tokens, out_tokens, uncounted FROM token_use WHERE engine NOT LIKE '${CLAUDE_ENGINE}%')
+            WHERE day >= ?`,
         )
-        .get(from) as unknown as UsageTotals;
-    };
+        .get(firstDay(now, days)) as unknown as UsageTotals;
     return { today: { ...since(1) }, last_30_days: { ...since(30) } };
+  }
+
+  /** Token numbers by purpose (core 0.20.0): today, the last 7 and the last 30 days. */
+  tokenSummary(now = new Date()): TokenSummary {
+    const since = (days: number) =>
+      (
+        this.db
+          .prepare(
+            `SELECT purpose, claude, SUM(calls) AS calls, SUM(in_tokens) AS in_tokens, SUM(out_tokens) AS out_tokens,
+                    SUM(cache_read) AS cache_read, SUM(cache_write) AS cache_write, SUM(uncounted) AS uncounted
+               FROM (SELECT day, purpose, engine LIKE '${CLAUDE_ENGINE}%' AS claude, calls, in_tokens, out_tokens, cache_read, cache_write, uncounted FROM token_use
+                     UNION ALL SELECT day, 'unknown', 0, calls, in_tokens, out_tokens, 0, 0, uncounted FROM usage)
+              WHERE day >= ? GROUP BY purpose, claude ORDER BY SUM(in_tokens + out_tokens) DESC, purpose`,
+          )
+          .all(firstDay(now, days)) as unknown as Array<Omit<PurposeTotals, 'claude'> & { claude: number }>
+      ).map((r) => ({ ...r, claude: r.claude === 1 }));
+    return { today: since(1), last_7_days: since(7), last_30_days: since(30) };
   }
 
   /**
@@ -212,7 +281,7 @@ export class Store {
 
   /** Several counts that belong together (one report of the plugin): all of them or none. */
   countEvents(counts: Record<string, number>, at = new Date()): void {
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     try {
       for (const [kind, n] of Object.entries(counts)) this.countEvent(kind, n, at);
       this.db.exec('COMMIT');
@@ -222,8 +291,8 @@ export class Store {
     }
   }
 
-  /** The events of today and of the last 30 days, by kind. */
-  eventSummary(now = new Date()): { today: Record<string, number>; last_30_days: Record<string, number>; days: number } {
+  /** The events of today, of the last 7 and of the last 30 days, by kind. */
+  eventSummary(now = new Date()): { today: Record<string, number>; last_7_days: Record<string, number>; last_30_days: Record<string, number>; days: number } {
     const since = (days: number) => {
       const from = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - days + 1));
       const rows = this.db.prepare('SELECT kind, SUM(n) AS n FROM event WHERE day >= ? GROUP BY kind ORDER BY kind').all(from) as Array<{ kind: string; n: number }>;
@@ -231,7 +300,7 @@ export class Store {
     };
     const from30 = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() - 29));
     const days = (this.db.prepare('SELECT COUNT(DISTINCT day) AS d FROM event WHERE day >= ?').get(from30) as { d: number }).d;
-    return { today: since(1), last_30_days: since(30), days: Number(days) };
+    return { today: since(1), last_7_days: since(7), last_30_days: since(30), days: Number(days) };
   }
 
   /** Totals since a time, for the gate of phase 1. No text. */
@@ -258,6 +327,7 @@ export class Store {
    * (requests, tokens, events).
    */
   trim(maxEntries: number): { translations: number; failures: number; requests: number } {
+    this.puts = 0;
     const n = (this.db.prepare('SELECT COUNT(*) AS n FROM translation').get() as { n: number }).n;
     const translations =
       n > maxEntries
@@ -268,6 +338,7 @@ export class Store {
     const requests = Number(this.db.prepare('DELETE FROM request WHERE at < ?').run(Date.now() - 365 * 24 * 60 * 60_000).changes);
     const oldest = localDay(new Date(Date.now() - 365 * 24 * 60 * 60_000));
     this.db.prepare('DELETE FROM usage WHERE day < ?').run(oldest);
+    this.db.prepare('DELETE FROM token_use WHERE day < ?').run(oldest);
     this.db.prepare('DELETE FROM event WHERE day < ?').run(oldest);
     return { translations, failures, requests };
   }
@@ -280,10 +351,29 @@ export class Store {
     const translations = Number(this.db.prepare('DELETE FROM translation').run().changes);
     const failures = Number(this.db.prepare('DELETE FROM failure').run().changes);
     this.db.prepare('DELETE FROM shadow').run();
-    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
-    this.db.exec('VACUUM');
-    this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+    this.finishClear();
     return { translations, failures };
+  }
+
+  /**
+   * Shrinks the file and empties the write-ahead log after `clear`. Another connection that reads
+   * (the export tool) blocks that: then the core tries again later. True: no cleared text is left.
+   */
+  finishClear(): boolean {
+    const emptied = () => (this.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get() as { busy: number }).busy === 0;
+    this.clearPending = true;
+    // A short wait: this runs in the core's only thread.
+    this.db.exec('PRAGMA busy_timeout = 200');
+    try {
+      emptied();
+      this.db.exec('VACUUM');
+      if (emptied()) this.clearPending = false;
+    } catch {
+      // Locked: the next attempt follows.
+    } finally {
+      this.db.exec('PRAGMA busy_timeout = 5000');
+    }
+    return !this.clearPending;
   }
 
   close(): void {

@@ -22,6 +22,11 @@ export interface LanguageProfile {
   keptSpans(text: string): string[];
   /** More hard failures that only this language can judge (the kind before a colon goes into the log). Undefined: none. */
   problems?: (src: string, out: string) => string[];
+  /**
+   * True when the language writes numbers as English does (1,234.5): only then a missing number may
+   * be handed to the translator as it stands (core 0.20.0). In German, 1,234 is another number.
+   */
+  englishNumbers?: boolean;
   /** Joins the pieces of a long paragraph after the translation. */
   joiner: string;
   /** The punctuation after a bold label ("**Title.** body", "**Title:** body", "**Title**: body"). */

@@ -339,7 +339,9 @@ export function loadConfig(env: Env, text?: string): Config {
     try {
       raw = JSON.parse((text ?? readFileSync(cfg.settingsFile, 'utf8')).replace(/^﻿/, ''));
     } catch (e) {
-      problems.push(`cannot read ${cfg.settingsFile}: ${(e as Error).message}`);
+      // The problems go into the diagnostics: never a value of the file, which may be a misplaced key
+      // (the message of JSON.parse quotes the text).
+      problems.push(`cannot read ${cfg.settingsFile}: ${e instanceof SyntaxError ? 'it is not valid JSON' : (e as Error).message}`);
     }
     if (raw !== undefined && !isObject(raw)) {
       problems.push(`${cfg.settingsFile}: expected a JSON object`);
@@ -372,7 +374,7 @@ export function loadConfig(env: Env, text?: string): Config {
       if (typeof t.glossary === 'string') cfg.commonGlossary = t.glossary;
       if (typeof t.language === 'string') {
         if (LANGUAGE_CODE.test(t.language)) cfg.language = t.language.toLowerCase();
-        else problems.push(`language: "${t.language}" is not a language code such as "ja" or "pt-br", ignored`);
+        else problems.push(`language: not a language code such as "ja" or "pt-br", ignored`);
       }
       if (backend !== undefined && backend !== null) {
         if (!isObject(backend)) problems.push('backend: expected an object, ignored');
@@ -384,7 +386,7 @@ export function loadConfig(env: Env, text?: string): Config {
           o.baseUrl = o.baseUrl.replace(/\/+$/, '');
           if (isPlamoTranslate(o.model) && backend.maxConcurrency === undefined) o.maxConcurrency = PLAMO_CONCURRENCY;
           if (!API_KEY_ENV.test(o.apiKeyEnv)) {
-            problems.push(`backend.apiKeyEnv: "${o.apiKeyEnv}" is not allowed (SOLOMONS_RING_..., or a name that ends in _API_KEY, _KEY or _TOKEN), ignored`);
+            problems.push(`backend.apiKeyEnv: this name is not allowed (SOLOMONS_RING_..., or a name that ends in _API_KEY, _KEY or _TOKEN), ignored`);
             o.apiKeyEnv = openAICompatibleDefaults().apiKeyEnv;
           }
           for (const k of Object.keys(o.extraBody)) {
@@ -393,7 +395,7 @@ export function loadConfig(env: Env, text?: string): Config {
           if (!o.baseUrl) problems.push('backend.baseUrl: required for openai-compatible');
           if (!o.model) problems.push('backend.model: required for openai-compatible');
           cfg.backend = o;
-        } else problems.push(`backend.type: "${String(backend.type)}" is not supported yet, ignored`);
+        } else problems.push('backend.type: not supported, ignored');
       }
     }
   }
@@ -403,7 +405,7 @@ export function loadConfig(env: Env, text?: string): Config {
   const envLanguage = env.SOLOMONS_RING_LANGUAGE?.trim();
   if (envLanguage) {
     if (LANGUAGE_CODE.test(envLanguage)) cfg.language = envLanguage.toLowerCase();
-    else problems.push(`SOLOMONS_RING_LANGUAGE: "${envLanguage}" is not a language code, ignored`);
+    else problems.push('SOLOMONS_RING_LANGUAGE: not a language code, ignored');
   }
   cfg.commonGlossary = env.SOLOMONS_RING_GLOSSARY ?? (cfg.commonGlossary || join(CORE_DIR, 'languages', cfg.language, 'glossary.txt'));
   cfg.userGlossary = env.SOLOMONS_RING_USER_GLOSSARY ?? join(dataDir, `glossary.${cfg.language}.txt`);

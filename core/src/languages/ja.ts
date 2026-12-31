@@ -31,22 +31,33 @@ function isEnglishFrame(text: string): boolean {
 /** Small English words, in lower case only: the `A` of 「A案」 and `OR` of 「OR 検索」 show no English phrase. */
 const SMALL_WORD = '(?<![\\w./@-])(?:the|an?|in|on|at|of|to|with|for|and|or|not|under|from|by|per|than|between)(?![\\w/@-])';
 const SMALL_WORD_ANYWHERE = new RegExp(SMALL_WORD);
-/** An English beginning up to the first Japanese character: 'Sales of さくら支店', 'Sales of 「北店」'. */
-const ENGLISH_START = new RegExp(`^[^぀-ヿ㐀-䶿一-鿿「『]*${SMALL_WORD}\\s*[(（「『]?[぀-ヿ㐀-䶿一-鿿]`);
-/** English words, then a colon or a bracket: 'Unit: 万円', 'Cost (万円)'. Not `GitHub:` or `macOS（…）`. */
-const ENGLISH_LABEL = /^[A-Za-z][a-z]+(?: [a-z]+)*\s*[:：(（]/;
+/**
+ * An English beginning up to the first Japanese character: 'Sales of さくら支店', 'Sales of 「北店」',
+ * 'For 大阪支店'. Not when a Japanese particle follows: 'Sign in の手順' is Japanese.
+ */
+const ENGLISH_START = new RegExp(
+  `^(?:[^぀-ヿ㐀-䶿一-鿿「『“"]*${SMALL_WORD}|(?:For|From|In|At|On|By|With|To|Of|Per|Between|Under))\\s*[(（「『]?(?![のをにがはでとへも](?![ぁ-ゖ]))[぀-ヿ㐀-䶿一-鿿]`,
+);
+/** English words, then a colon or a bracket: 'Unit: 万円', 'Branch Name: 大阪支店', 'Q1 Cost (万円)'. Not `GitHub:` or `macOS（…）`. */
+const ENGLISH_LABEL = /^(?:[A-Z]+\d*\s)?[A-Za-z][a-z]+(?: [A-Za-z][a-z]+)*\s*[:：(（]/;
+/** Names that often stand before a Japanese text: 「Claude: 設定画面」. */
+const PRODUCT = /^(?:Claude|Codex|Orca|Windows|Linux|Android|Chrome|Safari|Edge|Excel|Word|Teams|Slack|Notion|Docker|Google|Microsoft|Apple)(?![A-Za-z])/;
+/** Hiragana that a sentence has, not a name such as さくら支店. */
+const SENTENCE = /[をはがにでのとも]|です|ます|した|。/;
 
 /**
  * A short English heading, label or table cell with Japanese names or units in it: 'Sales of 北店
  * (万円)'. Counting letters took it as Japanese, and it stayed English without a mark (2026-12-30).
- * With hiragana (さくら支店) only an English beginning with a small word before the name counts,
- * because a Japanese sentence may hold an English phrase.
+ * With hiragana (さくら支店) only an English beginning counts, because a Japanese sentence may hold
+ * an English phrase. A product name before a Japanese text is no English label.
  */
 function isEnglishLabel(text: string): boolean {
-  const t = text.trim();
+  const t = text.replace(/\*\*/g, '').trim();
   if (ENGLISH_START.test(t)) return true;
-  const frame = t.replace(/「[^「」]*」|『[^『』]*』/g, ' ');
-  return !/[ぁ-ゖ]/.test(frame) && (SMALL_WORD_ANYWHERE.test(frame) || ENGLISH_LABEL.test(t));
+  const label = ENGLISH_LABEL.exec(t);
+  if (label && !PRODUCT.test(t) && !SENTENCE.test(t.slice(label[0].length))) return true;
+  const frame = t.replace(/「[^「」]*」|『[^『』]*』|“[^“”]*”|"[^"]*"/g, ' ');
+  return !/[ぁ-ゖ]/.test(frame) && SMALL_WORD_ANYWHERE.test(frame);
 }
 
 /** Text that is mainly Japanese already. Code spans do not count. */
@@ -103,6 +114,7 @@ export const ja: LanguageProfile = {
   hasTarget: hasJapanese,
   keptSpans: japaneseSpans,
   problems: japaneseProblems,
+  englishNumbers: true,
   // Japanese has no spaces between sentences.
   joiner: '',
   labelPunct: { '.': '。', ':': '：', space: '' },

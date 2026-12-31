@@ -32,6 +32,8 @@ def main(argv: list[str]) -> int:
     for name, text in HOOK.items():
         path = HOOKS / name
         path.write_text(text, encoding='utf-8', newline='\n')
+        # Git skips a hook that is not executable (macOS, Linux).
+        path.chmod(0o755)
         print(f'hook {name} installed')
     if argv[:1] == ['--author'] and len(argv) == 3:
         name, address = argv[1], argv[2]

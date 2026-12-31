@@ -383,7 +383,7 @@ test('config: the settings file, its problems, and environment variables over it
   assert.match(bad.settingsProblems[0], /^cannot read /);
   writeFileSync(join(dir, 'other.json'), JSON.stringify({ backend: { type: 'deepl' } }));
   assert.deepEqual(loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_SETTINGS: join(dir, 'other.json') }).settingsProblems, [
-    'backend.type: "deepl" is not supported yet, ignored',
+    'backend.type: not supported, ignored',
   ]);
 });
 

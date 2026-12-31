@@ -110,6 +110,10 @@ test('run: failures have fixed reasons, never text of the program', async () => 
     throw new Error('EINVAL');
   }) as unknown as typeof spawn;
   assert.equal((await runCheck(input('ok'), throws)).reason, 'start-failed');
+  // Tokens are reported only for a run that started (plugin 0.9.0).
+  assert.equal((await runCheck(input('ok'), throws)).started, false);
+  assert.equal((await runCheck(input('ok', { signal: AbortSignal.abort() }))).started, false);
+  assert.equal((await runCheck(input('ok'))).started, true);
   assert.equal(existsSync(cwd), false);
 });
 

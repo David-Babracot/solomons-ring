@@ -47,7 +47,7 @@ test('config: the language setting and the glossary of the language', () => {
   writeFileSync(join(dir, 'bad.json'), JSON.stringify({ language: 'Japanese!' }));
   const bad = loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_SETTINGS: join(dir, 'bad.json') });
   assert.equal(bad.language, 'ja');
-  assert.match(bad.settingsProblems[0], /^language: "Japanese!" is not a language code/);
+  assert.match(bad.settingsProblems[0], /^language: not a language code/);
   assert.equal(loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_LANGUAGE: 'ko' }).language, 'ko');
 });
 

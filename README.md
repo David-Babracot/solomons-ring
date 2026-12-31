@@ -47,10 +47,11 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 
 ## Use
 
-- **Pause** (panel or command): new replies stay English. A running chat keeps the English instruction until Orca restarts it.
+- **Pause** (panel or command): new replies stay English. A running chat keeps the English instruction until Orca restarts it. Pause is for chats only: `translate_document` still translates.
 - **Show or hide the English original** under each translation.
 - **The document tool**: switch on the MCP server `solomons-ring` in Orca's settings for MCP servers; then ask an agent to translate a Markdown file with `translate_document`.
-  In a Claude chat, this then happens without a request: Claude writes a report, summary, research result, comparison, plan or memo that you ask for as a Markdown file in English, and makes the translated copy. Project files such as `README.md` get no copy. To change this for one document, say so in your request, for example "write it directly in Japanese, no translation". This is an instruction to Claude, so Claude can sometimes decide differently.
+  In a Claude chat, this then happens without a request: Claude writes a report, summary, research result, comparison, plan or memo that you ask for as a Markdown file in English, and makes the translated copy. A long document can take more than a minute; Claude then calls the tool again until the copy is finished. Project files such as `README.md` get no copy. To change this for one document, say so in your request, for example "write it directly in Japanese, no translation". This is an instruction to Claude, so Claude can sometimes decide differently.
+- **Tokens** (panel, Manage): what the translator and the translation check used today and in the last 7 and 30 days, by purpose. Numbers only.
 - Commands: open the panel, pause, fold, copy diagnostics, restart the service, clear the stored translations.
 
 ## Privacy

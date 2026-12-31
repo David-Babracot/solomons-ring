@@ -19,6 +19,24 @@ export interface SettingsForm {
   url: string;
 }
 
+export type TokenPurpose = 'chat' | 'question' | 'document' | 'check' | 'other' | 'unknown';
+
+/** Tokens of one purpose, as the core counts them (core 0.20.0). */
+export interface TokenRow {
+  purpose: TokenPurpose;
+  /** True: Claude (a translation check); false: the translator. */
+  claude: boolean;
+  calls: number;
+  in_tokens: number;
+  out_tokens: number;
+  cache_read: number;
+  cache_write: number;
+  uncounted: number;
+}
+
+/** `rateLimited`: how often the translator refused a request because of its request limit. */
+export type TokenState = Record<'today' | 'last_7_days' | 'last_30_days', { rows: TokenRow[]; rateLimited: number }>;
+
 export interface PanelState {
   versions: { plugin: string; core: string; relay: string | null };
   core: { kind: 'ready' | 'starting' | 'failed'; version?: string; reason?: string };
@@ -56,6 +74,8 @@ export interface PanelState {
     problem: { at: number; kind: string; version: string } | null;
   };
   switches: { paused: boolean; fold: boolean };
+  /** Null: the core does not run, or it is older than 0.20.0. */
+  tokens: TokenState | null;
   /**
    * The translation check, so that the panel sees a change that it did not make itself: the last
    * job, a count that changes when the list and the texts in the panel are old (the stored

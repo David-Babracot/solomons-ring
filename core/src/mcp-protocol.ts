@@ -53,7 +53,8 @@ export function toolDefinition(lang: DocLanguage, entrance: Entrance) {
       `Write a ${lang.name} copy of an English Markdown document with the local translator, beside it: name.md -> name.${lang.code}.md. ` +
       'Run it again after you change the English document: only new or changed paragraphs are translated, and corrections by hand ' +
       `in unchanged paragraphs of the ${lang.name} file are kept. It refuses to overwrite a ${lang.name} file that it did not write, unless force is true. ` +
-      `Long documents can take minutes. The result lists blocks that stayed English (marked ${lang.untranslatedMark.trim()}).`,
+      'A long document continues in the background: when the answer says that it is not finished yet, call the tool again with the same arguments. ' +
+      `The result lists blocks that stayed English (marked ${lang.untranslatedMark.trim()}).`,
     inputSchema: { type: 'object', properties, required: ['path'] },
   };
 }
@@ -104,10 +105,48 @@ export interface ToolContext {
   translator: (lang: DocLanguage) => ChunkTranslator;
   /** Called before the run, e.g. to start the core. */
   prepare?: () => Promise<void>;
+  /** How long a call waits for the result (default `WAIT_MS`). */
+  waitMs?: number;
 }
 
-/** Runs of the same output file at the same time would overwrite each other: one at a time. */
-const running = new Set<string>();
+/**
+ * Long documents (core 0.20.0). Clients give up on a tool call after about a minute, so a call
+ * answers after `WAIT_MS` at the latest; the run continues, and the next call for the same file
+ * waits for it. One document is translated at a time, in the order of the calls. A result that no
+ * call has seen yet is kept for a while. When the process ends, the run ends without writing; the
+ * finished pieces are in the cache of the core.
+ */
+export const WAIT_MS = 45_000;
+const KEEP_MS = 10 * 60_000;
+const MAX_JOBS = 20;
+
+/** Results that no call has seen; the oldest leave first. */
+const MAX_FINISHED = 50;
+
+interface Job {
+  force: boolean;
+  /** The state of the source when the job was made. */
+  source: string;
+  promise: Promise<ToolResult>;
+  progress?: { done: number; total: number };
+  /** `output`: the file and its state after the run. */
+  finished?: { at: number; result: ToolResult; output?: { path: string; state: string } };
+}
+
+const jobs = new Map<string, Job>();
+let line: Promise<unknown> = Promise.resolve();
+
+/** Changes when the file changes, appears or disappears. */
+const fileState = (path: string): string => {
+  try {
+    const s = statSync(path);
+    return `${s.mtimeMs}:${s.size}`;
+  } catch {
+    return 'none';
+  }
+};
+/** Windows and macOS file names ignore case. */
+const samePathKey = (p: string) => (process.platform === 'linux' ? p : p.toLowerCase());
 
 export async function callTool(name: string, args: any, ctx: ToolContext): Promise<ToolResult> {
   if (name !== 'translate_document') return fail(`unknown tool: ${name}`);
@@ -119,22 +158,71 @@ export async function callTool(name: string, args: any, ctx: ToolContext): Promi
     source = s.path;
   } else {
     if (typeof args?.path !== 'string') return fail('path is required');
-    source = args.path;
-    out = typeof args.out === 'string' ? args.out : undefined;
+    source = resolve(args.path);
+    out = typeof args.out === 'string' ? resolve(args.out) : undefined;
   }
-  const key = resolve(out ?? source).toLowerCase();
-  if (running.has(key)) return fail('this document is being translated now; wait for that run to end');
-  running.add(key);
+  const force = args?.force === true;
+  let lang: DocLanguage;
   try {
     await ctx.prepare?.();
-    const lang = await ctx.language();
-    const r = await translateDocument(source, ctx.translator(lang), lang, { out, force: args?.force === true, keepForeign: ctx.entrance === 'http' });
-    return { content: [{ type: 'text', text: `${summary(r, lang)}\nOutput: ${r.output}` }], isError: false };
+    lang = await ctx.language();
   } catch (e) {
     return fail((e as Error).message);
-  } finally {
-    running.delete(key);
   }
+  // From here to the wait nothing is awaited, so two calls cannot start the same run.
+  const key = JSON.stringify([samePathKey(source), out ? samePathKey(out) : '', lang.code]);
+  for (const [k, j] of jobs) if (j.finished && Date.now() - j.finished.at > KEEP_MS) jobs.delete(k);
+  let job = jobs.get(key);
+  if (job?.finished) {
+    jobs.delete(key);
+    // The answer of a run that ended after its last call, as long as both files are as it left them.
+    const o = job.finished.output;
+    if (job.force === force && job.source === fileState(source) && (!o || o.state === fileState(o.path))) return job.finished.result;
+    job = undefined;
+  }
+  if (job && job.force !== force) return fail('this document is being translated now; wait for that run to end');
+  if (!job) {
+    if ([...jobs.values()].filter((j) => !j.finished).length >= MAX_JOBS) return fail('too many documents wait for their translation; try again later');
+    job = start(source, out, force, key, ctx);
+  }
+  const current = job;
+  let timer: NodeJS.Timeout | undefined;
+  const result = await Promise.race([current.promise, new Promise<undefined>((r) => (timer = setTimeout(() => r(undefined), ctx.waitMs ?? WAIT_MS)))]);
+  clearTimeout(timer);
+  if (result) {
+    if (jobs.get(key) === current) jobs.delete(key);
+    return result;
+  }
+  const p = current.progress;
+  const text =
+    `Not finished yet: ${p ? `${p.done} of ${p.total} chunks are done` : 'the document waits for another one'}. The translation continues in the background, and the file is not written yet. ` +
+    'Call translate_document again with the same arguments to wait for the result.';
+  return { content: [{ type: 'text', text }], isError: false };
+}
+
+function start(source: string, out: string | undefined, force: boolean, key: string, ctx: ToolContext): Job {
+  const job: Job = { force, source: fileState(source), promise: Promise.resolve(fail('not started')) };
+  let output: string | undefined;
+  const run = async (): Promise<ToolResult> => {
+    try {
+      const lang = await ctx.language();
+      const onProgress = (done: number, total: number) => void (job.progress = { done, total });
+      const r = await translateDocument(source, ctx.translator(lang), lang, { out, force, keepForeign: ctx.entrance === 'http', onProgress });
+      output = r.output;
+      return { content: [{ type: 'text', text: `${summary(r, lang)}\nOutput: ${r.output}` }], isError: false };
+    } catch (e) {
+      return fail((e as Error).message);
+    }
+  };
+  job.promise = line.then(run).then((result) => {
+    job.finished = { at: Date.now(), result, ...(output ? { output: { path: output, state: fileState(output) } } : {}) };
+    const finished = [...jobs].filter(([, j]) => j.finished);
+    for (const [k] of finished.slice(0, Math.max(0, finished.length - MAX_FINISHED))) jobs.delete(k);
+    return result;
+  });
+  line = job.promise;
+  jobs.set(key, job);
+  return job;
 }
 
 /**

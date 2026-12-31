@@ -58,6 +58,13 @@ export interface Backend {
    * must ask for consent before such a back end is used (PLAN-plugin.md section 10).
    */
   readonly remote: boolean;
+  /**
+   * Background work (documents) starts a piece only while fewer calls than this ran in the last
+   * minute, so that chat replies keep room under the server's request limit. Undefined: no limit.
+   */
+  readonly backgroundPerMinute?: number;
+  /** Called each time the server refuses a request because of its request limit (core 0.20.0). */
+  onRateLimit?: () => void;
   translate(req: PieceRequest): Promise<Translation>;
   /**
    * The forms to try, in order, while the hard checks fail. A back end that answers the same

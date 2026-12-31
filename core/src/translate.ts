@@ -8,8 +8,8 @@
 // request mostly finds them in the cache.
 
 import type { Backend, Translation } from './backends/backend.ts';
-import { cacheKey, type Store, type TranslationMeta } from './cache.ts';
-import { check, protect, unprotect } from './checks.ts';
+import { cacheKey, type Purpose, type Store, type TranslationMeta } from './cache.ts';
+import { check, protect, protectNumbers, unprotect } from './checks.ts';
 import type { Config } from './config.ts';
 import { glossaryFor, select, type Entry } from './glossary.ts';
 import { profileFor, type LanguageProfile } from './languages/index.ts';
@@ -27,6 +27,10 @@ export interface TranslateRequest {
   kind?: 'chat' | 'document';
   /** Background work (documents): chat replies and their prefetch go first. */
   background?: boolean;
+  /** The text before this part of a document (core 0.20.0); a chat reply comes whole and needs none. */
+  before?: string;
+  /** What the tokens are counted for (core 0.20.0). Default: `other`. */
+  purpose?: Purpose;
   /** Keep the pieces in the recent records for the translation check (core 0.18.0; chat replies of the relay only). */
   record?: boolean;
   /**
@@ -90,6 +94,8 @@ export function unmaskCodeSpans(text: string, names: Map<string, string>): strin
 
 const lostCodeSpans = (hard: string[]) => hard.filter((h) => h.startsWith('code span lost: ')).map((h) => h.slice('code span lost: '.length));
 
+const numbersMissing = (r: { soft: string[] }) => r.soft.filter((s) => s.startsWith('number: ')).map((s) => s.slice('number: '.length));
+
 /** One piece as the translator gets it. */
 export interface Piece {
   src: string;
@@ -106,6 +112,13 @@ export interface Piece {
  * When the first try changed a code span, the second try gets neutral names in place of the code
  * spans and puts them back afterwards (core 0.17.1): with the same text, PLaMo (temperature 0)
  * gave the same changed span again.
+ *
+ * When a number of the English text is missing in a result that passes the hard checks, the piece
+ * is translated once more with the missing numbers in backticks, which are removed afterwards (core
+ * 0.20.0; only for a language that writes numbers as English does). The result with fewer missing
+ * numbers stays, so a false alarm does no harm. `onFirst` gets the first good result: it counts
+ * when the second try comes too late, and a cancel during that try keeps it. Seen on
+ * 2026-12-31: "5.3 seconds" became 「6.3秒」, with every context, and 「`5.3`秒」 with backticks.
  */
 export async function translateChecked(
   backend: Pick<Backend, 'attempts' | 'translate'>,
@@ -114,23 +127,39 @@ export async function translateChecked(
   to: string,
   signal?: AbortSignal,
   onCall: (t: Translation) => void = () => {},
+  onFirst: (out: string) => void = () => {},
 ): Promise<{ out: string; hard: string[]; soft: string[] }> {
   const maxTokens = Math.min(2048, 96 + Math.ceil(p.src.length * 1.2));
   // Japanese terms go to the translator as code spans, so it copies them exactly.
   const guarded = protect(p.src, lang);
-  let last: { out: string; hard: string[]; soft: string[] } | undefined;
+  type Result = { out: string; hard: string[]; soft: string[] };
+  const run = async (f: Form | undefined, context: string, masked?: ReturnType<typeof maskCodeSpans>, numbers: string[] = []): Promise<Result> => {
+    const text = protectNumbers(masked?.text ?? guarded.text, numbers);
+    const c = await backend.translate({ text: text.text, from: 'en', to, context, glossary: p.entries, form: f, maxTokens, signal });
+    onCall(c);
+    const plain = unprotect(c.text, text.spans);
+    let out = unprotect(masked ? unmaskCodeSpans(plain, masked.names) : plain, guarded.spans);
+    if (p.form === 'plain') out = lang.finishPlain(out);
+    return { out, ...check(p.src, out, p.entries, c.truncated, lang) };
+  };
+  let last: Result | undefined;
   // A failed hard check gets the next try that the back end offers.
   for (const [i, f] of backend.attempts(p.form).entries()) {
     signal?.throwIfAborted();
     const context = i === 0 ? contextWith(p.context, p.before) : p.context;
     const lost = last ? lostCodeSpans(last.hard) : [];
     const masked = lost.length ? maskCodeSpans(guarded.text, p.src.match(/`[^`\n]+`/g) ?? []) : undefined;
-    const c = await backend.translate({ text: masked?.text ?? guarded.text, from: 'en', to, context, glossary: p.entries, form: f, maxTokens, signal });
-    onCall(c);
-    let out = unprotect(masked ? unmaskCodeSpans(c.text, masked.names) : c.text, guarded.spans);
-    if (p.form === 'plain') out = lang.finishPlain(out);
-    last = { out, ...check(p.src, out, p.entries, c.truncated, lang) };
-    if (last.hard.length === 0) return last;
+    last = await run(f, context, masked);
+    if (last.hard.length > 0) continue;
+    const missing = numbersMissing(last);
+    if (missing.length === 0 || !lang.englishNumbers || protectNumbers(masked?.text ?? guarded.text, missing).spans.length === 0) return last;
+    onFirst(last.out);
+    try {
+      const again = await run(f, context, masked, missing);
+      return again.hard.length === 0 && numbersMissing(again).length < missing.length ? again : last;
+    } catch {
+      return last;
+    }
   }
   if (!last) throw new Error('the back end offers no attempt');
   return last;
@@ -156,7 +185,9 @@ interface Job {
   background: boolean;
   /** Cancels the running piece when nobody wants it any more (step 1d). */
   controller: AbortController;
-  run: (signal: AbortSignal) => Promise<PieceResult>;
+  /** A good translation while an optional second try runs. */
+  first?: string;
+  run: (signal: AbortSignal, onFirst: (out: string) => void) => Promise<PieceResult>;
   resolve: (r: PieceResult) => void;
   promise: Promise<PieceResult>;
 }
@@ -167,6 +198,11 @@ export class Engine {
   /** Pieces that run now; at most `backend.maxConcurrency`. */
   private running = 0;
   private seq = 0;
+  /** The times of the calls of the last minute, for `Backend.backgroundPerMinute` (core 0.20.0). */
+  private calls: number[] = [];
+  private paceTimer: NodeJS.Timeout | undefined;
+  /** The length of that minute; tests make it shorter. */
+  paceWindowMs = 60_000;
   /** At most this many prefetch pieces wait in the queue; the oldest leave first. */
   maxPrefetchQueued = 300;
   /** Called after a new translation was stored (the parallel test of a second model). */
@@ -188,6 +224,13 @@ export class Engine {
     this.lang = profileFor(cfg.language);
   }
 
+  /** The translator in the token records: its kind and model, never its address. */
+  private get engineName(): string {
+    const s = this.backend.status() as { type?: unknown; model?: unknown };
+    const name = [s.type, s.model].filter((v) => typeof v === 'string' && v !== '').join('/');
+    return (name || this.backend.cacheId.split('|')[0]).slice(0, 120);
+  }
+
   private key(p: Piece): string {
     return cacheKey({ src: p.src, dir: `en-${this.cfg.language}`, form: p.form, context: contextWith(p.context, p.before), glossary: p.entries, backend: this.backend.cacheId });
   }
@@ -207,7 +250,7 @@ export class Engine {
     const session = req.session ?? '';
     const seq = ++this.seq;
     const lines = parse(req.text, this.lang.labelPunct);
-    const placed = slotsWithBefore(lines, (s) => this.lang.isMostlyTarget(s));
+    const placed = slotsWithBefore(lines, (s) => this.lang.isMostlyTarget(s), tail(req.before ?? ''));
     const all = placed.map((p) => p.slot);
     const glossary = glossaryFor([this.cfg.commonGlossary, this.cfg.userGlossary], req.cwd, this.lang.code, this.cfg.trustedProjects);
     const base = req.kind === 'document' ? this.lang.docContext : this.lang.chatContext;
@@ -242,8 +285,9 @@ export class Engine {
           return Promise.resolve<PieceResult>(entry.r);
         }
         // A piece that must not be stored never shares a job with one that is stored.
-        const job = this.enqueue(persist ? key : `${key}|nostore`, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal, persist), false, req.background === true);
+        const job = this.enqueue(persist ? key : `${key}|nostore`, seq, session, order++, (signal, onFirst) => this.translatePiece(piece, key, meta, signal, onFirst, req.purpose ?? 'other', persist), false, req.background === true);
         own.push(job);
+        entry.job = job;
         return job.promise.then((r) => (entry.r = r));
       });
       results.set(
@@ -268,6 +312,13 @@ export class Engine {
     // The deadline counts from the arrival of the request.
     await Promise.race([settled, new Promise((r) => (timer = setTimeout(r, Math.max(0, deadline - (Date.now() - t0)))))]);
     clearTimeout(timer);
+    // A piece whose optional second try still runs has a good translation already.
+    for (const [s, list] of tracked) {
+      if (done.has(s) || !list.every((e) => e.r?.out !== undefined || e.job?.first !== undefined)) continue;
+      for (const e of list) e.r ??= { out: e.job?.first, cached: false, failed: false };
+      done.set(s, list.map((e) => e.r!.out).join(this.lang.joiner));
+      counts.translated++;
+    }
     // Pieces that nobody waits for any more leave the queue; running ones are cancelled.
     for (const job of own) this.release(job);
 
@@ -348,7 +399,7 @@ export class Engine {
           result.known++;
           continue;
         }
-        this.enqueue(key, seq, session, order++, (signal) => this.translatePiece(piece, key, meta, signal), true, false);
+        this.enqueue(key, seq, session, order++, (signal, onFirst) => this.translatePiece(piece, key, meta, signal, onFirst, req.purpose ?? 'other'), true, false);
         result.queued++;
       }
     }
@@ -369,7 +420,7 @@ export class Engine {
     }
   }
 
-  private enqueue(key: string, seq: number, session: string, order: number, run: (signal: AbortSignal) => Promise<PieceResult>, prefetch: boolean, background: boolean): Job {
+  private enqueue(key: string, seq: number, session: string, order: number, run: Job['run'], prefetch: boolean, background: boolean): Job {
     const existing = this.inFlight.get(key);
     if (existing) {
       // A chat request or a prefetch that wants the same piece lifts it out of the background.
@@ -419,7 +470,33 @@ export class Engine {
     for (let i = 1; i < this.queue.length; i++) {
       if (better(rank(this.queue[i]), rank(this.queue[best]))) best = i;
     }
+    if (this.queue[best].background) {
+      // Only background work is left: it waits while the last minute was busy.
+      const wait = this.backgroundWait();
+      if (wait > 0) {
+        clearTimeout(this.paceTimer);
+        this.paceTimer = setTimeout(() => this.pump(), wait);
+        this.paceTimer.unref();
+        return undefined;
+      }
+    }
     return this.queue.splice(best, 1)[0];
+  }
+
+  /** Milliseconds until background work may start its next piece. */
+  private backgroundWait(): number {
+    const limit = this.backend.backgroundPerMinute;
+    if (!limit) return 0;
+    const now = Date.now();
+    this.calls = this.calls.filter((at) => at > now - this.paceWindowMs);
+    return this.calls.length < limit ? 0 : this.calls[this.calls.length - limit] + this.paceWindowMs - now + 1;
+  }
+
+  private noteCall(): void {
+    if (!this.backend.backgroundPerMinute) return;
+    this.calls.push(Date.now());
+    // Chat replies alone never look at the list: keep it short here too.
+    if (this.calls.length > 1000) this.calls = this.calls.slice(-500);
   }
 
   private pump(): void {
@@ -428,8 +505,9 @@ export class Engine {
       if (!job) return;
       this.running++;
       job.started = true;
+      this.noteCall();
       job
-        .run(job.controller.signal)
+        .run(job.controller.signal, (out) => (job.first = out))
         .catch((e: Error): PieceResult => {
           if (job.controller.signal.aborted) this.log('translation cancelled: nobody waits');
           else this.log(`translation error: ${e.message}`);
@@ -444,15 +522,18 @@ export class Engine {
     }
   }
 
-  private async translatePiece(p: Piece, key: string, meta: TranslationMeta, signal: AbortSignal, persist = true): Promise<PieceResult> {
+  private async translatePiece(p: Piece, key: string, meta: TranslationMeta, signal: AbortSignal, onFirst: (out: string) => void, purpose: Purpose, persist = true): Promise<PieceResult> {
+    let calls = 0;
     const r = await translateChecked(this.backend, p, this.lang, this.cfg.language, signal, (c) => {
+      // The first call was noted at the start of the piece.
+      if (++calls > 1) this.noteCall();
       try {
-        this.store.usage(this.backend.cacheId, c.inTokens, c.outTokens);
+        this.store.tokens({ purpose, engine: this.engineName, inTokens: c.inTokens, outTokens: c.outTokens });
       } catch (e) {
         // The numbers are never worth a lost translation.
-        this.log(`usage not stored: ${(e as Error).message}`);
+        this.log(`tokens not stored: ${(e as Error).message}`);
       }
-    });
+    }, onFirst);
     if (r.hard.length === 0) {
       if (!persist) return { out: r.out, cached: false, failed: false };
       this.store.put(key, r.out, r.soft, p.src, { ...meta, core: VERSION });
@@ -480,6 +561,7 @@ export function endsWithQuestion(pieces: string[]): boolean {
 /** A piece of a request and, once it is settled, its outcome. */
 interface TrackedPiece {
   piece: Piece;
+  job?: Job;
   r?: PieceResult;
 }
 

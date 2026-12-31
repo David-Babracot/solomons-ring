@@ -19,6 +19,12 @@ export function isPlamoTranslate(model: string): boolean {
 /** Pieces at the same time when the settings name no `maxConcurrency` (a reply has many short pieces). */
 export const PLAMO_CONCURRENCY = 4;
 
+/**
+ * Calls per minute up to which documents may start a piece. The API refused more than about 100
+ * requests in one minute (seen on 2026-12-30; its documentation names no number).
+ */
+export const PLAMO_BACKGROUND_PER_MINUTE = 60;
+
 /** The API refuses text with the model's control tokens. */
 const safe = (text: string) => text.replaceAll('<|plamo:', '<|plamo :');
 

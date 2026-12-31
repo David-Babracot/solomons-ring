@@ -48,6 +48,7 @@ class Gate implements Backend {
   readonly cacheId: string;
   readonly maxConcurrency: number;
   readonly remote: boolean;
+  readonly backgroundPerMinute: number | undefined;
   private inner: Backend;
   private block: NotReady | null;
 
@@ -57,6 +58,14 @@ class Gate implements Backend {
     this.cacheId = inner.cacheId;
     this.maxConcurrency = inner.maxConcurrency;
     this.remote = inner.remote;
+    this.backgroundPerMinute = inner.backgroundPerMinute;
+  }
+
+  get onRateLimit(): (() => void) | undefined {
+    return this.inner.onRateLimit;
+  }
+  set onRateLimit(f: (() => void) | undefined) {
+    this.inner.onRateLimit = f;
   }
 
   translate(req: PieceRequest): Promise<Translation> {

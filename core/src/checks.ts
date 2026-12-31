@@ -11,10 +11,83 @@ export interface CheckResult {
 }
 
 const CODE_SPAN = /`[^`\n]+`/g;
-const SCALE_WORD = /^\s*(?:million|billion|thousand|trillion|k\b|m\b)/i;
+/** Words that change the digits: PLaMo rightly writes "75.5 million" as 「7,550万」. "5m" is five minutes, "5M" and "$5m" are not. */
+const SCALE = '(?:(?:million|billion|thousand|trillion|bn|[kK])(?![A-Za-z])|M(?![A-Za-z]))';
+const SCALE_WORD = new RegExp(`^\\s*${SCALE}`);
+/** "2 to 3 million": the first number gets its scale word after the second one. */
+const RANGE_SCALE = new RegExp(`^\\s*(?:to|and|or|[-–—~〜])\\s*[$€£¥]?\\d[\\d.,]*\\s*${SCALE}`);
+/** Code spans, link targets and URLs: their digits are no numbers of the text. */
+const NOT_PROSE = /`[^`\n]+`|\]\([^)\s]*\)|https?:\/\/[^\s)>]+/g;
+const NUMBER = /\d{1,3}(?:,\d{3})+(?!\d)(?:\.\d+)?|\d+(?:\.\d+)*/g;
 
-function normalise(text: string): string {
-  return text.replace(/[\s,，]/g, '').replace(/[０-９]/g, (d) => String.fromCharCode(d.charCodeAt(0) - 0xfee0));
+/** Full-width digits as ASCII digits; the text keeps its length. */
+const halfWidth = (text: string) => text.replace(/[０-９．，]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0));
+
+/**
+ * The numbers of an English text that its translation must hold. `value`: without the commas
+ * between thousands. Left out: numbers from 10,000 and numbers with a scale word (they may become
+ * 「18万4000」), ordinals ("1st" may become 「最初」), and digits of names ("v2", "utf-8", ".5").
+ */
+function numbersOf(text: string): Array<{ index: number; length: number; value: string }> {
+  const t = halfWidth(text).replace(NOT_PROSE, (s) => ' '.repeat(s.length));
+  const out: Array<{ index: number; length: number; value: string }> = [];
+  for (const m of t.matchAll(NUMBER)) {
+    const before = t.slice(Math.max(0, m.index - 2), m.index);
+    const after = t.slice(m.index + m[0].length, m.index + m[0].length + 40);
+    if (/[A-Za-z_.]$|[A-Za-z]-$/.test(before)) continue;
+    if (/^(?:st|nd|rd|th)(?![A-Za-z])/.test(after) || /^[千万億兆]/.test(after)) continue;
+    if (SCALE_WORD.test(after) || RANGE_SCALE.test(after) || (/[$€£¥]$/.test(before) && /^m(?![A-Za-z])/.test(after))) continue;
+    const value = m[0].replaceAll(',', '');
+    if (!/\..*\./.test(value) && Number(value) >= 10000) continue;
+    // "09:00" may become 「9時」.
+    if (value === '00' && before.endsWith(':')) continue;
+    out.push({ index: m.index, length: m[0].length, value });
+  }
+  return out;
+}
+
+/** The ways to write a number: 1234 as "1,234", "1.234" or "1 234", 5.3 as "5,3", 1.50 as "1.5", 09 as "9". */
+function writtenAs(value: string): RegExp {
+  const end = '(?!\\d|\\.\\d|,\\d{3}(?!\\d))';
+  if (/\..*\./.test(value)) return new RegExp(`(?<![\\d.])${value.replaceAll('.', '\\.')}${end}`);
+  const [whole, fraction = ''] = value.split('.');
+  const digits = whole.replace(/^0+(?=\d)/, '');
+  const grouped = digits.replace(/\B(?=(?:\d{3})+$)/g, "[.,\\s'’]?");
+  const kept = fraction.replace(/0+$/, '');
+  const zeros = fraction.length - kept.length;
+  const tail = kept ? `[.,]${kept}0{0,${zeros}}` : zeros ? `(?:[.,]0{1,${zeros}})?` : '';
+  return new RegExp(`(?<![\\d.])0*${grouped}${tail}${end}`);
+}
+
+/**
+ * Numbers of the English text that the translation does not hold as whole numbers (core 0.20.0):
+ * "5.3" is not in 「15.3秒」 or 「6.3秒」. Each language may write them in its own way ("5,3").
+ */
+export function missingNumbers(src: string, out: string): string[] {
+  const result = halfWidth(out);
+  return numbersOf(src)
+    .filter((n) => !writtenAs(n.value).test(result))
+    .map((n) => n.value);
+}
+
+/**
+ * Puts these numbers (as `missingNumbers` names them) into backticks: a translator copies a code
+ * span exactly. `spans`: what `unprotect` takes out of the backticks again.
+ */
+export function protectNumbers(text: string, numbers: string[]): { text: string; spans: string[] } {
+  const wanted = new Set(numbers);
+  const codeSpans = new Set([...text.matchAll(/`([^`\n]+)`/g)].map((m) => m[1]));
+  const spans: string[] = [];
+  let out = '';
+  let from = 0;
+  for (const n of numbersOf(text)) {
+    const raw = text.slice(n.index, n.index + n.length);
+    if (!wanted.has(n.value) || codeSpans.has(raw)) continue;
+    spans.push(raw);
+    out += `${text.slice(from, n.index)}\`${raw}\``;
+    from = n.index + n.length;
+  }
+  return { text: out + text.slice(from), spans };
 }
 
 /**
@@ -65,7 +138,6 @@ export function check(src: string, out: string, glossary: Entry[], truncated: bo
   for (const span of src.match(CODE_SPAN) ?? []) {
     if (!out.includes(span)) hard.push(`code span lost: ${span}`);
   }
-  const plain = src.replace(CODE_SPAN, ' ');
   for (const span of lang.keptSpans(src)) {
     if (!out.includes(span)) hard.push(`${lang.name} span lost: ${span}`);
   }
@@ -81,16 +153,6 @@ export function check(src: string, out: string, glossary: Entry[], truncated: bo
     if (!out.includes(e.target)) soft.push(`glossary: ${e.en} -> ${e.target}`);
   }
   if ((src.match(/\*\*/g)?.length ?? 0) !== (out.match(/\*\*/g)?.length ?? 0)) soft.push('bold marks differ');
-  const flat = normalise(out);
-  const numberRe = /\d+(?:[.,]\d+)*/g;
-  let m: RegExpExecArray | null;
-  while ((m = numberRe.exec(plain)) !== null) {
-    const raw = m[0];
-    const value = normalise(raw);
-    const after = plain.slice(m.index + raw.length, m.index + raw.length + 12);
-    // PLaMo writes "184,000" as "18万4000" and "75.5 million" as "7,550万", which is correct.
-    if (SCALE_WORD.test(after) || Number(value.replace(/\.(?=.*\.)/g, '')) >= 10000) continue;
-    if (!flat.includes(value)) soft.push(`number: ${raw}`);
-  }
+  for (const raw of missingNumbers(src, out)) soft.push(`number: ${raw}`);
   return { hard, soft };
 }

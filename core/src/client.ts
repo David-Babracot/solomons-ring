@@ -61,11 +61,11 @@ export async function coreLanguage(): Promise<string> {
 
 /** Translates chunks with the running core, as long as its language stays `language`. */
 export function coreTranslator(language: string): ChunkTranslator {
-  return async (text, cwd) => {
+  return async (text, cwd, before) => {
     const r = await fetch(`${BASE}/translate`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', ...authHeaders() },
-      body: JSON.stringify({ text, cwd, session: 'document', kind: 'document', background: true, deadline_ms: 600_000 }),
+      body: JSON.stringify({ text, cwd, before, session: 'document', kind: 'document', background: true, deadline_ms: 600_000 }),
       signal: AbortSignal.timeout(620_000),
     });
     if (!r.ok) throw new Error(`the core answered ${r.status}`);

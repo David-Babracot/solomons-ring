@@ -6,6 +6,7 @@
 // back by position. A string that stays English comes back unchanged with `translated: false`,
 // without the mark, so a client can show it as it is.
 
+import type { Purpose } from './cache.ts';
 import type { LanguageProfile } from './languages/profile.ts';
 import type { Engine, Status } from './translate.ts';
 
@@ -26,7 +27,7 @@ export async function translateItems(
   engine: Engine,
   lang: Pick<LanguageProfile, 'untranslatedMark'>,
   items: string[],
-  opts: { session?: string; cwd?: string; deadlineMs?: number; store?: boolean } = {},
+  opts: { session?: string; cwd?: string; deadlineMs?: number; store?: boolean; purpose?: Purpose } = {},
 ): Promise<ItemsResult> {
   const t0 = Date.now();
   // One line per item: line breaks and runs of spaces become one space.
@@ -40,6 +41,7 @@ export async function translateItems(
     cwd: opts.cwd,
     deadlineMs: opts.deadlineMs ?? 20_000,
     kind: 'chat',
+    purpose: opts.purpose,
     ...(opts.store === false ? { store: false } : {}),
   });
   if (r.status === 'unavailable' || r.status === 'skipped') return { ...unchanged(r.status), ms: r.ms };

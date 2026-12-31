@@ -94,6 +94,8 @@ export interface CheckRunResult {
    * check may start before this promise is fulfilled.
    */
   ended?: Promise<void>;
+  /** False: Claude never ran, so no tokens were used. */
+  started: boolean;
 }
 
 /** The arguments after the program (a list: no shell reads them). */
@@ -119,7 +121,7 @@ const MAX_OUTPUT = 1024 * 1024;
 const tokens = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0);
 
 /** Reads only the fields that a check needs from Claude's JSON answer. */
-export function parseAnswer(text: string): Omit<CheckRunResult, 'ms'> {
+export function parseAnswer(text: string): Omit<CheckRunResult, 'ms' | 'started'> {
   let j: any;
   try {
     j = JSON.parse(text);
@@ -135,7 +137,7 @@ export function parseAnswer(text: string): Omit<CheckRunResult, 'ms'> {
   return { ok: true, structured: j.structured_output, usage };
 }
 
-type Answer = Omit<CheckRunResult, 'ms'>;
+type Answer = Omit<CheckRunResult, 'ms' | 'started'>;
 
 const KILL_GRACE_MS = 5000;
 
@@ -147,13 +149,13 @@ const KILL_GRACE_MS = 5000;
  */
 export async function runCheck(input: CheckRunInput, start: typeof spawn = spawn): Promise<CheckRunResult> {
   const t0 = Date.now();
-  const timed = (a: Answer): CheckRunResult => ({ ...a, ms: Date.now() - t0 });
-  if (input.signal?.aborted) return timed({ ok: false, reason: 'cancelled' });
+  const timed = (a: Answer, started = a.reason !== 'start-failed'): CheckRunResult => ({ ...a, started, ms: Date.now() - t0 });
+  if (input.signal?.aborted) return timed({ ok: false, reason: 'cancelled' }, false);
   let dir: string;
   try {
     dir = mkdtempSync(join(tmpdir(), 'solomons-ring-check-'));
   } catch {
-    return timed({ ok: false, reason: 'no-temp-folder' });
+    return timed({ ok: false, reason: 'no-temp-folder' }, false);
   }
   // Nothing private is in the folder: a folder that cannot be removed is no reason to fail.
   const clean = () => rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {});

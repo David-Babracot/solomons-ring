@@ -108,14 +108,14 @@ test('tokens: every finished call of the translator counts, a stored translation
 test('tokens: local days, the last 30 of them, and old days leave', () => {
   const s = new Store(':memory:');
   const now = new Date(2026, 11, 17, 0, 30);
-  s.usage('a', 10, 1, now);
-  s.usage('b', 20, 2, new Date(2026, 11, 16, 23, 59));
-  s.usage('a', 40, 4, new Date(2026, 10, 18, 0, 0));
-  s.usage('a', 80, 8, new Date(2026, 10, 17, 23, 59));
+  s.tokens({ purpose: 'chat', engine: 'a', inTokens: 10, outTokens: 1 }, now);
+  s.tokens({ purpose: 'chat', engine: 'b', inTokens: 20, outTokens: 2 }, new Date(2026, 11, 16, 23, 59));
+  s.tokens({ purpose: 'chat', engine: 'a', inTokens: 40, outTokens: 4 }, new Date(2026, 10, 18, 0, 0));
+  s.tokens({ purpose: 'chat', engine: 'a', inTokens: 80, outTokens: 8 }, new Date(2026, 10, 17, 23, 59));
   const u = s.usageSummary(now);
   assert.deepEqual([u.today.calls, u.today.in_tokens, u.today.out_tokens], [1, 10, 1]);
   assert.deepEqual([u.last_30_days.days, u.last_30_days.calls, u.last_30_days.in_tokens, u.last_30_days.out_tokens], [3, 3, 70, 7]);
-  s.usage('a', 5, 5, new Date(2020, 0, 1));
+  s.tokens({ purpose: 'chat', engine: 'a', inTokens: 5, outTokens: 5 }, new Date(2020, 0, 1));
   s.trim(10);
   assert.equal(s.usageSummary(new Date(2020, 0, 1)).last_30_days.calls, 4);
   s.close();

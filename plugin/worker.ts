@@ -23,6 +23,7 @@ import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, ty
 import type { CheckGroupsAnswer, CheckStatus, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
 import { installRelay, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
+import { tokenState } from './panel/token-view.ts';
 import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
 import { check as checkTranslation } from '../core/src/checks.ts';
 import { profileFor } from '../core/src/languages/index.ts';
@@ -325,6 +326,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         problem: seen?.problem ?? null,
       },
       switches: (({ paused, fold }) => ({ paused, fold }))(readPluginState(cfg.dataDir)),
+      tokens: tokenState(h),
       check: { ...checks.brief(), askedAt: checkAskedAt },
     };
   };
@@ -543,6 +545,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       if (!found.ok) return { ok: false, reason: found.reason };
       const r = await runCheck({ launch: found.launch, model: CHECK_MODEL, system, prompt, schema, timeoutMs: 120_000, signal });
       orca.log(`translation check: ${r.ok ? 'answer' : r.reason} after ${r.ms} ms`);
+      // The tokens of Claude, also of a run that failed or was stopped; without numbers it counts as
+      // a call without numbers.
+      if (r.started) {
+        const u = r.usage;
+        void request('/tokens', { engine: `claude-code/${CHECK_MODEL}`, ...(u ? { in_tokens: u.input, out_tokens: u.output, cache_read: u.cacheRead, cache_write: u.cacheWrite } : {}) }).catch(() => {});
+      }
       return { ok: r.ok, reason: r.reason, structured: r.structured, usage: r.usage, ended: r.ended };
     },
     translate: async (texts, signal) => {

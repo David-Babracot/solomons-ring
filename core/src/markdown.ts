@@ -13,7 +13,8 @@ export interface Slot {
 /** One output line: literal strings and slots, in order. */
 export type Line = Array<string | Slot>;
 
-const FENCE = /^\s*(`{3,}|~{3,})/;
+/** An opening or closing fence. A line such as ```` ```a``` ```` is a code span, not a fence (CommonMark 4.5). */
+const FENCE = /^\s*(`{3,}(?=[^`]*$)|~{3,})/;
 const HEADING = /^(\s*#{1,6}\s+)(.*)$/;
 const LIST = /^(\s*(?:[-*+]|\d{1,9}[.)])\s+(?:\[[ xX]\]\s+)?)(.*)$/;
 const QUOTE = /^(\s*(?:>\s?)+)(.*)$/;
@@ -220,11 +221,20 @@ export function tail(text: string, max = BEFORE_MAX): string {
  * reference, so that "The order is fixed now" after a text about columns is not about a purchase.
  * A table cell gets the text before the table: a neighbouring cell says little, and the same cell
  * in another row keeps its stored translation. `skip`: text that does not count (already in the
- * target language).
+ * target language). `initial`: the text before the whole part, for a part of a longer document.
  */
-export function slotsWithBefore(lines: Line[], skip: (src: string) => boolean = () => false): Array<{ slot: Slot; before: string }> {
+export function slotsWithBefore(lines: Line[], skip: (src: string) => boolean = () => false, initial = ''): Array<{ slot: Slot; before: string }> {
+  return walk(lines, skip, initial).slots;
+}
+
+/** The text that stands before whatever follows these lines (core 0.20.0). */
+export function textAfter(lines: Line[], skip: (src: string) => boolean = () => false, initial = ''): string {
+  return walk(lines, skip, initial).before;
+}
+
+function walk(lines: Line[], skip: (src: string) => boolean, initial: string): { slots: Array<{ slot: Slot; before: string }>; before: string } {
   const out: Array<{ slot: Slot; before: string }> = [];
-  let before = '';
+  let before = initial;
   for (const line of lines) {
     const table = typeof line[0] === 'string' && /^\s*\|$/.test(line[0]);
     for (const part of line) {
@@ -233,7 +243,7 @@ export function slotsWithBefore(lines: Line[], skip: (src: string) => boolean = 
       if (!table && !skip(part.src)) before = tail(part.src);
     }
   }
-  return out;
+  return { slots: out, before };
 }
 
 /** Puts the text together. `render` gives the text of each slot. */

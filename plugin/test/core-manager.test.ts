@@ -144,7 +144,7 @@ test('status bar: the text and the tone follow the state, in the language of the
   const warn = statusOf({ kind: 'ready', health: core('1.0.0', { backend: { type: 'openai-compatible', state: 'error', remote: true, last_error: 'answered 401' } }) }, t);
   assert.deepEqual([warn.tone, warn.icon], ['warning', 'warning']);
   assert.equal(failed.icon, 'error');
-  assert.match(warn.tooltip, /Reply text leaves this PC/);
+  assert.match(warn.tooltip, /The text of replies and translated documents leaves this PC/);
   assert.match(warn.tooltip, /answered 401/);
   const paused = statusOf({ kind: 'ready', health: core('1.0.0') }, t, { paused: true });
   // Step 5c: while paused, gray with the pause icon, and still the name.

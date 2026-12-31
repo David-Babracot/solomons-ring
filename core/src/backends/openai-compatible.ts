@@ -9,7 +9,7 @@ import type { OpenAICompatibleSettings } from '../config.ts';
 import { languageName as name } from '../languages/index.ts';
 import type { Form } from '../markdown.ts';
 import { isLoopback, type Backend, type PieceRequest, type Translation } from './backend.ts';
-import { isPlamoTranslate, PLAMO_API_VERSION, plamoRequest } from './plamo-api.ts';
+import { isPlamoTranslate, PLAMO_API_VERSION, plamoRequest, PLAMO_BACKGROUND_PER_MINUTE } from './plamo-api.ts';
 
 /** Part of the cache key: raise it when the prompt or the extraction changes. */
 export const CHAT_PROMPT_VERSION = 1;
@@ -135,6 +135,8 @@ export class OpenAICompatibleBackend implements Backend {
   readonly cacheId: string;
   readonly maxConcurrency: number;
   readonly remote: boolean;
+  readonly backgroundPerMinute: number | undefined;
+  onRateLimit: (() => void) | undefined;
   private cfg: OpenAICompatibleSettings;
   private apiKey: string | undefined;
   private log: (msg: string) => void;
@@ -152,6 +154,7 @@ export class OpenAICompatibleBackend implements Backend {
     this.maxConcurrency = cfg.maxConcurrency;
     this.cacheId = chatCacheId(cfg);
     this.remote = !isLoopback(cfg.baseUrl);
+    this.backgroundPerMinute = this.remote && isPlamoTranslate(cfg.model) ? PLAMO_BACKGROUND_PER_MINUTE : undefined;
   }
 
   status() {
@@ -220,6 +223,7 @@ export class OpenAICompatibleBackend implements Backend {
       // The log and /health never hold text from the server: an error message may repeat parts
       // of the key or of the request (review after step 4). A known status gets a short hint.
       await r.body?.cancel().catch(() => {});
+      if (r.status === 429) this.onRateLimit?.();
       const wait = r.status === 429 ? retryAfterMs(r.headers.get('retry-after')) : undefined;
       // A longer wait (a daily limit) is an error that the user should see.
       if (wait !== undefined && wait <= MAX_RATE_WAIT_MS) return Math.max(wait, 200);

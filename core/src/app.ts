@@ -53,11 +53,11 @@ import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import type { Backend } from './backends/backend.ts';
 import { createBackend, notReadyText, readiness } from './backends/index.ts';
-import { Store } from './cache.ts';
+import { Store, type Purpose } from './cache.ts';
 import { TOKEN_FILE, type Config } from './config.ts';
 import { translateItems, MAX_ITEMS } from './items.ts';
 import { profileFor } from './languages/index.ts';
-import { handleRpc, type ToolContext } from './mcp-protocol.ts';
+import { handleRpc, WAIT_MS, type ToolContext } from './mcp-protocol.ts';
 import { RecentStore } from './recent.ts';
 import { RelayStateStore } from './relay-state.ts';
 import { ShadowRunner, type ShadowDeps } from './shadow.ts';
@@ -75,8 +75,16 @@ const INTERNAL_SESSIONS = new Set(['setup-panel', 'translation-check']);
  * the findings sit (a piece that ends with a question, the last checked piece, elsewhere).
  */
 const PLUGIN_EVENTS = new Set(['check_done', 'check_clean', 'check_failed', 'finding_question', 'finding_last', 'finding_other']);
+/** The session of the document tool's requests (`client.ts`); other documents come from other programs. */
+const DOCUMENT_SESSION = 'document';
+/** What the plugin may report with `POST /tokens` (core 0.20.0): a translation check by Claude Code. */
+const CLAUDE_ENGINE = /^claude-code\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const MAX_TOKENS_REPORTED = 100_000_000;
 /** Requests that need the token also with `auth: "transition"`: no old relay sends them. */
-const tokenAlways = (path: string) => path === '/recent' || path.startsWith('/recent/') || path === '/events';
+const tokenAlways = (path: string) => path === '/recent' || path.startsWith('/recent/') || path === '/events' || path === '/tokens';
+/** A question card of a chat, the explanations of a check, or texts of the panel and of other programs. */
+const itemsPurpose = (session: unknown): Purpose =>
+  typeof session !== 'string' || session === '' ? 'other' : session === 'translation-check' ? 'check' : INTERNAL_SESSIONS.has(session) ? 'other' : 'question';
 /** JSON-RPC messages in one `/mcp` request (clients send one; a batch runs in order). */
 const MAX_MCP_BATCH = 10;
 
@@ -156,7 +164,6 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   mkdirSync(cfg.dataDir, { recursive: true });
   for (const p of cfg.settingsProblems) log(`settings: ${p}`);
   const store = new Store(cfg.dataDir);
-  store.trim(cfg.cacheMaxEntries);
   const env = opts.env ?? process.env;
   const backend = opts.backend ?? createBackend(cfg, env, log);
   log(`back end ${backend.cacheId}, max concurrency ${backend.maxConcurrency}, remote ${backend.remote}`);
@@ -165,6 +172,13 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   const notReady = readiness(cfg, backend, cfg.backend.type === 'openai-compatible' && Boolean(env[cfg.backend.apiKeyEnv]));
   if (notReady) log(`translator not ready: ${notReadyText(notReady)}`);
   const engine = new Engine(cfg, store, backend, log);
+  backend.onRateLimit = () => {
+    try {
+      store.countEvent('rate_limit');
+    } catch (e) {
+      log(`event not stored: ${(e as Error).message}`);
+    }
+  };
   const recent = new RecentStore();
   engine.recent = recent;
   const lang = profileFor(cfg.language);
@@ -188,7 +202,6 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
   let lastRequest = Date.now();
   let port = cfg.port;
   let tokenless = 0;
-  let puts = 0;
   let closed = false;
   let ownerPid = opts.ownerPid;
 
@@ -199,8 +212,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       if (notReady) throw new Error(notReadyText(notReady));
     },
     language: async () => lang,
-    translator: () => async (text, cwd) => {
-      const r = await engine.translate({ text, cwd, session: 'document', kind: 'document', background: true, deadlineMs: 600_000 });
+    translator: () => async (text, cwd, before) => {
+      const r = await engine.translate({ text, cwd, before, session: DOCUMENT_SESSION, kind: 'document', purpose: 'document', background: true, deadlineMs: 600_000 });
       return { text: r.text, status: r.status };
     },
   };
@@ -217,9 +230,11 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     if (messages.length > MAX_MCP_BATCH) throw new HttpError(400, `at most ${MAX_MCP_BATCH} messages in one request`);
     // One after the other: a batch must not start many document runs at once.
     const answers: object[] = [];
+    // All messages of one request share one wait, so that the client gets an answer in time.
+    const until = Date.now() + WAIT_MS;
     for (const m of messages) {
       if (m?.method === 'tools/call') log(`mcp tools/call ${JSON.stringify(String(m.params?.name ?? '').slice(0, 64))}`);
-      const a = await handleRpc(m, lang, mcpContext);
+      const a = await handleRpc(m, lang, { ...mcpContext, waitMs: Math.max(0, until - Date.now()) });
       if (a !== undefined) answers.push(a);
     }
     if (answers.length === 0) {
@@ -259,6 +274,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         settings: { file: cfg.settingsFile, problems: cfg.settingsProblems, configured: cfg.configured },
         queue: engine.queueLength,
         tokens: store.usageSummary(),
+        token_use: store.tokenSummary(),
         recent_records: recent.size,
         events: store.eventSummary(),
         ...(shadow ? { shadow: shadow.status() } : {}),
@@ -280,8 +296,12 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     if (req.method === 'POST' && url.pathname === '/translate') {
       const body = await readJson(req);
       if (typeof body.text !== 'string') return send(res, 400, { error: 'text is required' });
+      const session = typeof body.session === 'string' ? body.session : '';
+      const purpose: Purpose = body.kind === 'document' ? (session === DOCUMENT_SESSION ? 'document' : 'other') : session !== '' ? 'chat' : 'other';
       const r = await engine.translate({
         text: body.text,
+        before: body.kind === 'document' && typeof body.before === 'string' ? body.before : undefined,
+        purpose,
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         session: typeof body.session === 'string' ? body.session : undefined,
         deadlineMs: Number.isFinite(body.deadline_ms) ? Math.max(0, Math.min(600_000, body.deadline_ms)) : undefined,
@@ -292,11 +312,6 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         record: auth !== undefined && body.kind !== 'document' && typeof body.session === 'string' && body.session !== '',
       });
       log(`translate status=${r.status} blocks=${r.blocks} new=${r.translated} cached=${r.cached} failed=${r.failed} late=${r.late} skipped=${r.skipped} chars=${body.text.length} ms=${r.ms}`);
-      puts += r.translated;
-      if (puts >= 500) {
-        puts = 0;
-        store.trim(cfg.cacheMaxEntries);
-      }
       return send(res, 200, { ...r, language: cfg.language, mark: lang.untranslatedMark, fold_label: lang.foldLabel });
     }
     if (req.method === 'POST' && url.pathname === '/translate/items') {
@@ -311,6 +326,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         deadlineMs: Number.isFinite(body.deadline_ms) ? Math.max(0, Math.min(600_000, body.deadline_ms)) : undefined,
         store: body.store !== false,
+        purpose: itemsPurpose(body.session),
       });
       log(`items status=${r.status} items=${items.length} translated=${r.items.filter((i) => i.translated).length} ms=${r.ms}`);
       // A question card of a chat (the relay sends the chat's session); not the panel's own texts.
@@ -322,6 +338,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       if (typeof body.text !== 'string') return send(res, 400, { error: 'text is required' });
       const r = engine.prefetch({
         text: body.text,
+        purpose: typeof body.session === 'string' && body.session !== '' ? 'chat' : 'other',
         cwd: typeof body.cwd === 'string' ? body.cwd : undefined,
         session: typeof body.session === 'string' ? body.session : undefined,
       });
@@ -351,6 +368,17 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       store.countEvents(counts);
       return send(res, 200, { ok: true });
     }
+    if (req.method === 'POST' && url.pathname === '/tokens') {
+      // One finished run of Claude for a translation check (core 0.20.0); numbers only, or none
+      // when Claude told none. Fixed codes: the answer never repeats what the request said.
+      const body = await readJson(req);
+      if (typeof body?.engine !== 'string' || !CLAUDE_ENGINE.test(body.engine)) return send(res, 400, { error: 'bad-engine' });
+      const given = [body.in_tokens, body.out_tokens, body.cache_read, body.cache_write];
+      const none = given.every((n) => n === undefined || n === null);
+      if (!none && !given.every((n) => Number.isInteger(n) && n >= 0 && n <= MAX_TOKENS_REPORTED)) return send(res, 400, { error: 'bad-tokens' });
+      store.tokens({ purpose: 'check', engine: body.engine, ...(none ? {} : { inTokens: body.in_tokens, outTokens: body.out_tokens, cacheRead: body.cache_read, cacheWrite: body.cache_write }) });
+      return send(res, 200, { ok: true });
+    }
     if (req.method === 'GET' && url.pathname === '/recent') {
       return send(res, 200, { records: recent.list() });
     }
@@ -361,7 +389,7 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     if (req.method === 'POST' && url.pathname === '/cache/clear') {
       const r = store.clear();
       const records = recent.clear();
-      log(`cache cleared: ${r.translations} translations, ${r.failures} failed checks, ${records} recent records`);
+      log(`cache cleared: ${r.translations} translations, ${r.failures} failed checks, ${records} recent records${store.clearPending ? '; another program reads the database, the file is cleaned later' : ''}`);
       return send(res, 200, { ok: true, ...r });
     }
     if (req.method === 'POST' && url.pathname === '/owner') {
@@ -407,7 +435,24 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     }
   });
 
+  /**
+   * Small regular work (core 0.20.0): documents, prefetched and item texts are stored too, so the
+   * limits of the store do not depend on chat requests. Also a clear that another program delayed.
+   */
+  let trimmedAt = 0;
+  const upkeep = () => {
+    try {
+      if (store.clearPending && store.finishClear()) log('cleared text removed from the database file');
+      if (store.puts >= 500 || Date.now() - trimmedAt > 24 * 60 * 60_000) {
+        trimmedAt = Date.now();
+        store.trim(cfg.cacheMaxEntries);
+      }
+    } catch (e) {
+      log(`store upkeep: ${(e as Error).message}`);
+    }
+  };
   const idleCheck = setInterval(() => {
+    upkeep();
     // While the worker lives, it owns the core: only the model server stops when idle.
     if (ownerPid !== undefined && alive(ownerPid)) return;
     if (Date.now() - lastRequest > cfg.coreIdleMs && engine.queueLength === 0) core.close('idle');
@@ -466,6 +511,8 @@ export function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
       writeFileSync(tmp, token, { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, tokenFile);
       log(`core ${VERSION} listening on 127.0.0.1:${port}, pid ${process.pid}, auth ${cfg.auth}${opts.ownerPid ? `, owner ${opts.ownerPid}` : ''}`);
+      // Only the core that owns the port changes the store.
+      upkeep();
       // Only the core that owns the port takes over a model server of the core before it.
       backend.adopt?.().catch((e: Error) => log(`adopt: ${e.message}`));
       shadow?.start();
