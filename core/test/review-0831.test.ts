@@ -23,6 +23,13 @@ import { Engine } from '../src/translate.ts';
 
 const tmp = () => mkdtempSync(join(tmpdir(), 'sr-0831-'));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+/** Waits until something is true, however slow the computer is. */
+const until = async (what: () => boolean) => {
+  const end = Date.now() + 20_000;
+  while (!what() && Date.now() < end) await sleep(5);
+  // The run notes its result right after it wrote the file.
+  await sleep(30);
+};
 const config = (over: Partial<Config> = {}): Config => {
   const dir = tmp();
   return { ...loadConfig({ SOLOMONS_RING_DATA: dir, SOLOMONS_RING_PLAMO_URL: 'http://127.0.0.1:1' }), port: 0, commonGlossary: join(dir, 'no'), userGlossary: join(dir, 'no'), ...over };
@@ -117,7 +124,7 @@ test('jobs: a result that no call has seen counts only while its files are as th
   writeFileSync(src, 'Text.\n');
   const slow = tool({ waitMs: 10 }, 40);
   assert.match(await call({ path: src }, slow), /^Not finished/);
-  await sleep(120);
+  await until(() => existsSync(out));
   rmSync(out);
   // The file is gone: a new run writes it again.
   assert.match(await call({ path: src }, tool()), /1 translated/);
@@ -125,7 +132,7 @@ test('jobs: a result that no call has seen counts only while its files are as th
   // The language of the core changed: not the old answer.
   writeFileSync(src, 'Text, changed.\n');
   await call({ path: src }, slow);
-  await sleep(120);
+  await until(() => readFileSync(out, 'utf8').includes('訳:Text, changed.'));
   const de = generic('de', 'German');
   assert.match(await call({ path: src }, tool({ language: async () => de })), /a\.de\.md/);
   assert.ok(existsSync(join(dir, 'a.de.md')));
@@ -139,14 +146,19 @@ test('jobs: two sources with one output are two runs; unseen results take no pla
   assert.ok(a.includes('1 translated') && b.includes('1 translated'), `${a} | ${b}`);
   assert.match(readFileSync(out, 'utf8'), /from b\.md.*\n訳:Text b\./);
 
-  const quick = tool({ waitMs: 0 }, 50);
+  // The runs wait at a gate, so the test does not depend on the speed of the computer.
+  let open = () => {};
+  const gate = new Promise<void>((r) => (open = r));
+  const held = tool({ waitMs: 0, translator: () => async (t) => (await gate, ok(t)) });
   for (let i = 0; i < 20; i++) {
-    writeFileSync(join(dir, `n${i}.md`), `Number.\n`);
-    assert.match(await call({ path: join(dir, `n${i}.md`) }, quick), /^Not finished/);
+    writeFileSync(join(dir, `n${i}.md`), 'Number.\n');
+    assert.match(await call({ path: join(dir, `n${i}.md`) }, held), /^Not finished/);
   }
   writeFileSync(join(dir, 'more.md'), 'More.\n');
-  assert.match(await call({ path: join(dir, 'more.md') }, quick), /too many documents/);
-  await sleep(1500);
+  assert.match(await call({ path: join(dir, 'more.md') }, held), /too many documents/);
+  open();
+  // All 20 end, and no call asks for their results.
+  await until(() => existsSync(join(dir, 'n19.ja.md')));
   assert.match(await call({ path: join(dir, 'more.md') }, tool()), /1 translated/);
 });
 
