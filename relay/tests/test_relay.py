@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -890,15 +891,20 @@ flags = {"creationflags": 0x00000008 | 0x00000200} if sys.platform == "win32" el
 subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2]], close_fds=False, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **flags)
 """
 CORE = """
-import http.server, os, sys, threading
+import http.server, os, socketserver, sys, threading
 class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a): pass
     def do_GET(self):
         data = b'{"ok":true,"name":"solomons-ring-core"}'
         self.send_response(200); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
+        if self.path == "/quit": threading.Timer(0.1, lambda: os._exit(0)).start()
     def do_POST(self): self.send_error(404)
-threading.Timer(20, lambda: os._exit(0)).start()
-http.server.ThreadingHTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
+# Not HTTPServer: it looks up the name of the computer between bind and listen, which takes many
+# seconds on some Macs (GitHub's); the relay gives up before that.
+class S(socketserver.ThreadingTCPServer):
+    allow_reuse_address = os.name != "nt"
+threading.Timer(120, lambda: os._exit(0)).start()
+S(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 """
 
 
@@ -908,6 +914,14 @@ def test_core_start() -> None:
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
+
+    def core_answers(path: str = "/health") -> bool:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}{path}", timeout=10) as r:
+                return r.status == 200
+        except OSError:
+            return False
+
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as d:
         tmp = Path(d)
         exe = setup(tmp, core=f"127.0.0.1:{port}")
@@ -915,14 +929,20 @@ def test_core_start() -> None:
         (tmp / "core.py").write_text(CORE, encoding="utf-8")
         with (tmp / CFG).open("a", encoding="utf-8") as f:
             f.writelines(f"core_start = {a}\n" for a in (sys.executable, tmp / "start.py", tmp / "core.py", port))
-        t0 = time.perf_counter()
-        # Returns when the relay has ended and nobody holds its output any more.
-        p = subprocess.run([str(exe), *CHAT], input=b"{}\n", capture_output=True, timeout=60)
-        took = time.perf_counter() - t0
-        with socket.socket() as s:
-            runs = s.connect_ex(("127.0.0.1", port)) == 0
-        check("core start: the core runs after the chat", p.returncode == 7 and runs, f"{p.returncode} {runs}")
-        check("core start: the core does not hold the pipes of the chat", took < 12, f"{took:.1f}s")
+        p = subprocess.Popen([str(exe), *CHAT], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        assert p.stdin and p.stdout
+        p.stdin.write(b"{}\n")
+        p.stdin.close()
+        # The output ends when the relay has ended and nobody else holds it.
+        ended = threading.Event()
+        reader = threading.Thread(target=lambda: (p.stdout.read(), ended.set()), daemon=True)
+        reader.start()
+        code = p.wait(timeout=60)
+        released = ended.wait(10)
+        check("core start: the core runs after the chat", code == 7 and core_answers(), str(code))
+        check("core start: the core does not hold the pipes of the chat", released)
+        core_answers("/quit")
+        reader.join(10)
 
 
 def summary_of(out: list[bytes]) -> str:
