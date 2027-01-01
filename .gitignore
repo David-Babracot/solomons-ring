@@ -13,3 +13,5 @@ __pycache__/
 *.sqlite-wal
 *.sqlite-shm
 core.token
+# Notes and test files of this PC: never committed.
+/local/
