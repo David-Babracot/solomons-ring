@@ -586,3 +586,57 @@ test('keeper: the copy of a replaced file is complete, also when a broken one li
   const v = await no.press(sha256Of(OTHER));
   assert.ok(v.problem !== null && no.now()!.equals(OTHER));
 });
+
+test('keeper: a file that takes the path while the first one starts has to start itself', async () => {
+  // OLD is there and starts slowly; meanwhile NEW, also known, takes the path. Only OLD starts.
+  let answer = () => {};
+  const first = new Promise<void>((r) => (answer = r));
+  let probes = 0;
+  const k = kept({ probe: async () => (probes++ === 0 ? (await first, '1.0.0') : null) }, OLD);
+  k.keeper.start();
+  assert.deepEqual([k.keeper.view().install, k.keeper.view().checking], ['older', true]);
+  const ready = k.keeper.ready();
+  rmSync(k.target);
+  k.put(NEW);
+  answer();
+  assert.equal(await ready, false);
+  assert.deepEqual([k.keeper.view().install, k.keeper.view().checking, probes], ['blocked', false, 2]);
+});
+
+test('keeper: the copy of a replaced relay runs when the user puts it back', { skip: WINDOWS }, async () => {
+  const k = kept({}, OTHER);
+  const saved = join(k.binDir, 'saved');
+  await k.press(sha256Of(OTHER));
+  const [name] = readdirSync(saved);
+  assert.equal(statSync(join(saved, name)).mode & 0o777, 0o755);
+  // The same file again: the copy that is there gets its rights back.
+  chmodSync(join(saved, name), 0o600);
+  k.put(OTHER);
+  await k.press(sha256Of(OTHER));
+  assert.deepEqual([readdirSync(saved), statSync(join(saved, name)).mode & 0o777], [[name], 0o755]);
+});
+
+test('keeper: a relay of this PC that is blocked later is tried again with the button; a very large one is not read', { skip: WINDOWS }, async () => {
+  let runs = true;
+  const k = kept({ io: { accept: async () => {}, version: async () => '2.1.0' }, probe: async () => (runs ? '2.1.0' : null) }, OLD);
+  const local = join(k.root, 'dist-local', RELAY_EXE);
+  mkdirSync(join(k.root, 'dist-local'));
+  writeFileSync(local, 'a build of this PC');
+  k.keeper.start();
+  await k.keeper.idle();
+  assert.equal(await k.keeper.ready(), true);
+  runs = false;
+  chmodSync(k.target, 0o700);
+  assert.equal(await k.keeper.ready(), false);
+  assert.equal(k.keeper.view().install, 'blocked');
+  runs = true;
+  await k.press();
+  assert.deepEqual([k.keeper.view().install, k.count.downloads], ['current', 0]);
+  const large = kept({}, NEW);
+  mkdirSync(join(large.root, 'dist-local'));
+  writeFileSync(join(large.root, 'dist-local', RELAY_EXE), '');
+  truncateSync(join(large.root, 'dist-local', RELAY_EXE), 3 * 1024 ** 3);
+  large.keeper.start();
+  await large.keeper.idle();
+  assert.deepEqual([large.keeper.view().install, large.keeper.view().problem], ['current', 'wrong-file']);
+});

@@ -66,6 +66,7 @@
   "relay.retry": "Try again",
   "relay.downloading": "Downloading: {percent}%",
   "relay.installing": "Checking and installing …",
+  "relay.checking": "Checking the relay …",
   "relay.done": "Relay {version} is installed.",
   "relay.reset": "If Claude chats do not start now: open {settings} › {agents} › {claude} in Orca and press {reset} on the field {command}. Claude then works without the translation.",
   "relay.problem.offline": "The download failed: there is no connection to GitHub.",

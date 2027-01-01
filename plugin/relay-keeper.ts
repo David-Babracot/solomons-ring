@@ -7,11 +7,11 @@
 // scanner, a rule of a company). So each known file at the path is also started once with its version
 // flag, and again when it changes; the panel offers its path to Orca only after that.
 
-import { lstatSync, readFileSync } from 'node:fs';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import type { PanelState, RelayProblem } from './protocol.ts';
 import { downloadRelay, programPlatform, readPin, RelayError, sha256Of, type RelayFile, type RelayPin } from './relay-download.ts';
-import { cleanStages, placeRelay, RELAY_EXE, relayAt, restoreRightToRun, type PlaceIo, type RelayAtPath } from './relay-setup.ts';
+import { cleanStages, placeRelay, readRelay, RELAY_EXE, relayAt, restoreRightToRun, type PlaceIo, type RelayAtPath } from './relay-setup.ts';
 import { relayVersion } from './support.ts';
 
 export interface KeeperOptions {
@@ -33,7 +33,7 @@ export interface KeeperOptions {
   probe?: (exe: string) => Promise<string | null>;
 }
 
-export type RelayView = Pick<PanelState['relay'], 'install' | 'version' | 'offered' | 'size' | 'working' | 'problem' | 'file'>;
+export type RelayView = Pick<PanelState['relay'], 'install' | 'version' | 'offered' | 'size' | 'working' | 'problem' | 'file' | 'checking'>;
 
 /** A relay that did not start is tried again after this time: a virus scanner may have finished. */
 const PROBE_AGAIN_MS = 60_000;
@@ -79,7 +79,8 @@ export class RelayKeeper {
 
   /** A relay built on this PC takes the path, as a download does: only the checked copy is started. */
   private async useLocal(): Promise<void> {
-    const data = readFileSync(this.o.localExe);
+    const data = readRelay(this.o.localExe)?.data;
+    if (!data) throw new RelayError('wrong-file', 'the relay of this PC is no plain file, or too large');
     const sha256 = sha256Of(data);
     const at = relayAt(this.path);
     let version: string | null;
@@ -117,11 +118,18 @@ export class RelayKeeper {
     return this.knownVersion(relayAt(this.path)) !== undefined;
   }
 
-  /** Whether Orca can use the path: a known relay lies there and starts. */
+  /** Whether Orca and this worker can use the path: the known relay that lies there now has started. */
   async ready(): Promise<boolean> {
-    this.check();
-    await this.started?.ended;
-    return this.trusted() && this.started?.runs === true;
+    // Another file may take the path while the first one starts: then that one has to start too.
+    for (let i = 0; i < 3; i++) {
+      this.check();
+      const started = this.started;
+      if (!started) return false;
+      await started.ended;
+      const at = relayAt(this.path);
+      if (at.kind === 'file' && at.state === started.state) return started.runs === true && this.knownVersion(at) !== undefined;
+    }
+    return false;
   }
 
   /** Starts a known relay once, in the background, when it changed since the last time. */
@@ -132,9 +140,11 @@ export class RelayKeeper {
     const last = this.started;
     if (last?.state === at.state && (last.runs === null || (!again && (last.runs || Date.now() - last.at < PROBE_AGAIN_MS)))) return;
     restoreRightToRun(this.path);
-    const now = relayAt(this.path);
+    // Read again just before the start: still the file that is known.
+    const now = relayAt(this.path, true);
+    if (now.kind !== 'file' || now.sha256 !== at.sha256) return void (this.started = null);
     // Until the answer comes, the last one for the same file counts.
-    const started = { state: now.kind === 'file' ? now.state : at.state, runs: null as boolean | null, before: last?.state === at.state ? last.runs : null, at: Date.now(), ended: Promise.resolve() };
+    const started = { state: now.state, runs: null as boolean | null, before: last?.state === at.state ? last.runs : null, at: Date.now(), ended: Promise.resolve() };
     started.ended = this.probe(this.path)
       .catch(() => null)
       .then((v) => {
@@ -167,8 +177,10 @@ export class RelayKeeper {
             : at.kind === 'missing'
               ? 'missing'
               : 'unknown';
+    const known = this.started !== null && at.kind === 'file' && this.started.state === at.state && (this.started.runs ?? this.started.before) !== null;
     return {
       install,
+      checking: version !== undefined && !known,
       version: version ?? null,
       offered: offered?.version ?? null,
       size: offered?.size ?? null,
@@ -184,8 +196,15 @@ export class RelayKeeper {
    */
   install(replace?: string): void {
     const file = this.offered;
-    if (this.job || !file || this.local) return;
+    if (this.job) return;
     const before = relayAt(this.path, true);
+    if (this.local) {
+      // Development: the same relay again, or once more a start of the one that is there.
+      this.problem = null;
+      if (before.kind === 'file' && before.sha256 === this.local.sha256) return this.check(true);
+      return this.run(0, () => this.useLocal());
+    }
+    if (!file) return;
     const known = this.knownVersion(before) !== undefined;
     if (before.kind === 'foreign') {
       this.problem = 'link';

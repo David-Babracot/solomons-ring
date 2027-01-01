@@ -101,7 +101,9 @@ def names_itself(path: Path) -> str:
     """The version that a program of this system names; it was checked before."""
     path.chmod(0o755)
     try:
-        return subprocess.run([str(path), "--solomons-ring-relay-version"], capture_output=True, text=True, timeout=20).stdout.strip()
+        r = subprocess.run([str(path), "--solomons-ring-relay-version"], capture_output=True, text=True, timeout=20)
+        # The plugin does not accept a program that ends with an error either.
+        return r.stdout.strip() if r.returncode == 0 else f"nothing (exit code {r.returncode})"
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"nothing ({type(e).__name__})"
 

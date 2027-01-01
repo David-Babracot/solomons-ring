@@ -66,6 +66,7 @@
   "relay.retry": "もう一度試す",
   "relay.downloading": "ダウンロード中: {percent}%",
   "relay.installing": "確認して入れています…",
+  "relay.checking": "中継プログラムを確認しています…",
   "relay.done": "中継プログラム {version} を入れました。",
   "relay.reset": "Claude のチャットを開始できないときは、Orca の {settings} › {agents} › {claude} を開き、{command} 欄の {reset} を押してください。翻訳なしで Claude を使えます。",
   "relay.problem.offline": "GitHub に接続できないため、ダウンロードできませんでした。",

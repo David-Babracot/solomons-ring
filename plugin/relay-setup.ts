@@ -15,7 +15,7 @@
 // of the relay that was built on this PC.
 
 import { execFile } from 'node:child_process';
-import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync, type Stats } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 import { LOCALE_TAG } from './i18n.ts';
 import { MAX_RELAY_BYTES, RelayError, sha256Of } from './relay-download.ts';
@@ -77,20 +77,43 @@ export type RelayAtPath =
   | { kind: 'file'; sha256: string; state: string }
   | { kind: 'unreadable'; detail: string };
 
+/**
+ * The bytes of a plain file of at most `MAX_RELAY_BYTES`; null for anything else. One open file is
+ * checked and read, so a file that takes the name in between is neither followed nor read.
+ */
+export function readRelay(path: string): { data: Buffer; state: string; mode: number } | null {
+  const s = lstatSync(path);
+  if (!s.isFile() || s.size > MAX_RELAY_BYTES) return null;
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  try {
+    const open = fstatSync(fd);
+    if (!open.isFile() || open.size > MAX_RELAY_BYTES) return null;
+    // One byte more than allowed: a file that grows is noticed.
+    const data = Buffer.alloc(Math.min(open.size, MAX_RELAY_BYTES) + 1);
+    let n = 0;
+    for (let got = 1; got > 0 && n < data.length; n += got) got = readSync(fd, data, n, data.length - n, null);
+    if (n > open.size) return null;
+    return { data: data.subarray(0, n), state: stateOf(s), mode: open.mode & 0o777 };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const stateOf = (s: Stats) => [s.ino, s.size, s.mtimeMs, s.ctimeMs, s.mode].join(':');
+
 /** The last checksum of each path: the panel asks every 5 s. */
 const hashed = new Map<string, { state: string; sha256: string }>();
 
 /** Looks at the path without following a link and without starting anything. `fresh`: reads it in any case. */
 export function relayAt(path: string, fresh = false): RelayAtPath {
   try {
-    const s = lstatSync(path);
-    if (!s.isFile() || s.size > MAX_RELAY_BYTES) return { kind: 'foreign' };
-    const state = [s.ino, s.size, s.mtimeMs, s.ctimeMs, s.mode].join(':');
     const last = hashed.get(path);
-    if (!fresh && last?.state === state) return { kind: 'file', sha256: last.sha256, state };
-    const sha256 = sha256Of(readFileSync(path));
-    hashed.set(path, { state, sha256 });
-    return { kind: 'file', sha256, state };
+    if (!fresh && last?.state === stateOf(lstatSync(path))) return { kind: 'file', ...last };
+    const file = readRelay(path);
+    if (!file) return { kind: 'foreign' };
+    const now = { state: file.state, sha256: sha256Of(file.data) };
+    hashed.set(path, now);
+    return { kind: 'file', ...now };
   } catch (e) {
     return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unreadable', detail: (e as Error).message };
   }
@@ -237,7 +260,11 @@ function keepCopy(target: string, sha256: string, stage: string, binDir: string)
   const saved = join(binDir, 'saved');
   mkdirSync(saved, { recursive: true });
   const copy = join(stage, 'copy');
-  writeFileSync(copy, readFileSync(target), { flag: 'wx', mode: 0o600 });
+  const old = readRelay(target);
+  if (!old) throw new RelayError('changed');
+  writeFileSync(copy, old.data, { flag: 'wx' });
+  // With its rights: put back by hand, it must run as before.
+  chmodSync(copy, old.mode);
   const complete = (path: string) => {
     const at = relayAt(path, true);
     return at.kind === 'file' && at.sha256 === sha256;
@@ -245,7 +272,7 @@ function keepCopy(target: string, sha256: string, stage: string, binDir: string)
   if (!complete(copy)) throw new RelayError('changed');
   for (let n = 1; n < 100; n++) {
     const path = join(saved, `${sha256.slice(0, 16)}${n === 1 ? '' : `-${n}`}-${RELAY_EXE}`);
-    if (complete(path)) return;
+    if (complete(path)) return chmodSync(path, old.mode);
     try {
       linkSync(copy, path);
       return;

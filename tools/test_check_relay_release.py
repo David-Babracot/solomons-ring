@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import hashlib
 import struct
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -66,7 +67,10 @@ class Tests(unittest.TestCase):
                 self.assertEqual(c.check(pin, where, False, "win32-x64"), [])
             finally:
                 c.names_itself = named
-            self.assertIn("nothing", c.names_itself(at / "win32-x64") or "nothing")
+            self.assertIn("nothing", c.names_itself(at / "win32-x64"))
+            if sys.platform != "win32":
+                (at / "fails").write_text("#!/bin/sh\necho 1.0.0\nexit 1\n")
+                self.assertEqual(c.names_itself(at / "fails"), "nothing (exit code 1)")
         self.assertTrue(c.check({**pin, "commit": "main"}, lambda p: None, False)[0].endswith("commit"))
         self.assertEqual(len(c.check({**pin, "files": {}}, lambda p: None, False)), 1)
         self.assertEqual([c.program(exe(0xAA64)), c.program(macho(0x01000007)), c.program(b"MZ"), c.program(b"")], ["win32-arm64", "darwin-x64", None, None])

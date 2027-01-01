@@ -269,7 +269,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // What the relay would start as Claude Code, asked at most every 30 s (the panel polls).
   let claudeSeen: { at: number; value: FoundClaude | null } = { at: 0, value: null };
   const claudeFound = async () => {
-    if (Date.now() - claudeSeen.at > CHECK_MS) claudeSeen = { at: Date.now(), value: relay.trusted() ? await findClaude(relayPath) : null };
+    if (Date.now() - claudeSeen.at > CHECK_MS) claudeSeen = { at: Date.now(), value: (await relay.ready()) ? await findClaude(relayPath) : null };
     return claudeSeen.value;
   };
   setupRelay();
@@ -425,7 +425,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         path: asCommand(relayPath),
         ...relayView,
         ...(RELAY_SUPPORTED ? {} : { install: 'unsupported' as const }),
-        claude: RELAY_SUPPORTED ? await claudeFound() : null,
+        // The first start of a relay can take a while: the panel does not wait for it.
+        claude: RELAY_SUPPORTED && !relayView.checking ? await claudeFound() : null,
       },
       seen: {
         version: seen?.version ?? null,
@@ -693,7 +694,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return r.status === 0 ? 'no-core' : 'records-expired';
     },
     run: async ({ system, prompt, schema, signal }) => {
-      if (!relay.trusted()) return { ok: false, reason: 'relay-missing' };
+      if (!(await relay.ready())) return { ok: false, reason: 'relay-missing' };
       const found = await findClaudeLaunch(relayPath, signal);
       if (!found.ok) return { ok: false, reason: found.reason };
       const r = await runCheck({ launch: found.launch, model: CHECK_MODEL, system, prompt, schema, timeoutMs: 120_000, signal });

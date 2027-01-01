@@ -111,6 +111,8 @@ export interface PanelState {
     /** The relay that the button installs, and its size in bytes. */
     offered: string | null;
     size: number | null;
+    /** A known relay lies there, and its first start has not answered yet. */
+    checking: boolean;
     /** The checksum of an unknown file: the button replaces only the file that the user saw. */
     file: string | null;
     /** A download or an installation runs: its bytes. */

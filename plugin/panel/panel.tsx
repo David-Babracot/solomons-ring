@@ -217,7 +217,9 @@ interface Facts {
 }
 
 /** A relay that can start chats lies at the path: the one of this version, or an older one. */
-const relayReady = (s: PanelState) => s.relay.install === 'current' || s.relay.install === 'older';
+const relayKnown = (s: PanelState) => s.relay.install === 'current' || s.relay.install === 'older';
+/** It also started: only then the panel shows its path. */
+const relayReady = (s: PanelState) => relayKnown(s) && !s.relay.checking;
 
 function factsOf(s: PanelState): Facts {
   const b = s.backend;
@@ -229,7 +231,7 @@ function factsOf(s: PanelState): Facts {
     core: s.core.kind === 'ready' ? 'success' : s.core.kind === 'failed' ? 'danger' : 'neutral',
     // Not set up yet: yellow (a task), not red (an error).
     translator: !b ? 'neutral' : b.notReady === 'unconfigured' ? 'warning' : b.notReady ? 'danger' : b.lastError ? 'danger' : 'success',
-    relay: s.relay.install === 'unsupported' ? 'neutral' : relayOk ? (s.relay.claude?.found !== false ? 'success' : 'danger') : s.relay.install === 'link' || s.relay.install === 'blocked' || s.relay.problem ? 'danger' : 'warning',
+    relay: s.relay.install === 'unsupported' || (relayKnown(s) && s.relay.checking) ? 'neutral' : relayOk ? (s.relay.claude?.found !== false ? 'success' : 'danger') : s.relay.install === 'link' || s.relay.install === 'blocked' || s.relay.problem ? 'danger' : 'warning',
     seen: seenOk === null ? (s.seen.lastChatAt === null ? 'warning' : 'neutral') : seenOk ? 'success' : 'warning',
     relayOk,
     seenOk,
@@ -243,7 +245,7 @@ function headline(s: PanelState): { tone: Tone; key: string } {
   if (s.core.kind === 'starting') return { tone: 'neutral', key: 'head.starting' };
   if (s.switches.paused) return { tone: 'neutral', key: 'head.paused' };
   if (s.fresh || s.backend?.notReady || s.relay.install === 'missing') return { tone: 'warning', key: 'head.setup' };
-  if (f.translator !== 'success' || f.relay !== 'success' || s.seen.problem || s.relayUpdatedAt || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
+  if (f.translator !== 'success' || (f.relay !== 'success' && !s.relay.checking) || s.seen.problem || s.relayUpdatedAt || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
   return { tone: 'success', key: 'head.ok' };
 }
 
@@ -291,7 +293,7 @@ const installRelay = (replace: string | null) =>
   act('relay', async () => {
     let next = await ask<PanelState>('sr.relayInstall', { replace });
     showState(next);
-    while (next.relay.working) {
+    while (next.relay.working || next.relay.checking) {
       await new Promise((r) => setTimeout(r, 1000));
       next = await ask<PanelState>('sr.state');
       showState(next);
@@ -309,6 +311,7 @@ function RelayCard({ s }: { s: PanelState }) {
   if (r.install === 'unsupported' && !r.problem) return <Text size="sm" muted>{t('check.relay.unsupported')}</Text>;
   const vars = { version: r.offered ?? '?', installed: r.version ?? '?', size: ((r.size ?? 0) / 1_000_000).toLocaleString(env.locale, { maximumFractionDigits: 1 }), path: r.path };
   const needed = r.install !== 'current' && r.offered !== null && r.install !== 'link';
+  if (r.checking && relayKnown(s) && !r.working) return <Spinner label={t('relay.checking')} />;
   if (r.install === 'current' && !r.problem && !r.working) return null;
   const bad = r.problem !== null || r.install === 'link' || r.install === 'blocked';
   const percent = r.working && r.working.total > 0 ? Math.floor((100 * r.working.done) / r.working.total) : 0;
@@ -458,7 +461,7 @@ function StatusTab({ s }: { s: PanelState }) {
               s.relay.install === 'unsupported'
                 ? t('value.unsupported')
                 : !f.relayOk
-                  ? t(s.relay.install === 'missing' ? 'value.relayMissing' : 'value.error')
+                  ? t(s.relay.install === 'missing' ? 'value.relayMissing' : relayKnown(s) ? 'relay.checking' : 'value.error')
                   : claude && !claude.found
                     ? t('value.noClaude')
                     : t('value.relayOk', { version: s.relay.version ?? '?', program: claude?.program ? fileName(claude.program) : 'claude' })
