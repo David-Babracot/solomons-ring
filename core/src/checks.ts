@@ -34,7 +34,7 @@ const halfWidth = (text: string) => text.replace(/[０-９．，]/g, (c) => Stri
  * The numbers of an English text that its translation must hold. `value`: without the commas
  * between thousands. Left out: numbers from 10,000 and numbers with a scale word (they may become
  * 「18万4000」), ordinals ("1st" may become 「最初」), and digits of names ("v2", "utf-8", ".5").
- * A number below zero holds its sign as "-" (core 0.20.1).
+ * A number below zero holds its sign as "-" (core 0.21.0).
  */
 function numbersOf(text: string): Array<{ index: number; length: number; value: string }> {
   const t = halfWidth(text).replace(NOT_PROSE, (s) => '\u0007'.repeat(s.length));

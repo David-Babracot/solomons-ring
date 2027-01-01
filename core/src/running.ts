@@ -1,4 +1,4 @@
-// `core.json` in the data folder names the port of the running core (core 0.20.1), so the plugin
+// `core.json` in the data folder names the port of the running core (core 0.21.0), so the plugin
 // worker finds a core that still runs on the port of the settings before. The worker runs in Orca's
 // Bun runtime: nothing here may need `node:sqlite` (the lock is in data-folder.ts).
 

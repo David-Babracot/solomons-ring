@@ -29,7 +29,7 @@ export function localFolders(answer: unknown): string[] {
 export function documentState(answer: unknown, port = MANIFEST_PORT): DocumentState | null {
   const a = answer as Partial<DocumentState> | undefined;
   if (!Array.isArray(a?.running) || !Array.isArray(a.blocked) || !Array.isArray(a.approved)) return null;
-  return { running: a.running, blocked: a.blocked, approved: a.approved, unsaved: a.unsaved === true, wrongPort: port === MANIFEST_PORT ? null : port };
+  return { running: a.running, blocked: a.blocked.map((b) => ({ ...b, choices: Array.isArray(b.choices) ? b.choices : [] })), approved: a.approved, unsaved: a.unsaved === true, wrongPort: port === MANIFEST_PORT ? null : port };
 }
 
 /** What the panel says about an answer of the core to a press; null when it did what the user asked. */

@@ -17,7 +17,7 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, realpathSync, statSync } from 'node:fs';
 import { basename, dirname, extname, isAbsolute, resolve } from 'node:path';
-import { localPath, realOf, REFUSED, type DocAccess } from './doc-access.ts';
+import { localPath, realOf, type DocAccess } from './doc-access.ts';
 import { summary, translateDocument, type ChunkTranslator, type DocLanguage } from './doc.ts';
 
 export { localPath };
@@ -207,10 +207,14 @@ export async function callTool(name: string, args: any, ctx: ToolContext): Promi
     if ('error' in asked) return fail(asked.error);
     // First the permission, then the look at the disk. From here on the real path is used, so a link
     // that changes later leads nowhere else; the copy then lies beside the real file.
-    const real = ctx.access ? await ctx.access.check(asked.path, deadline) : asked.path;
-    if (real === undefined) {
-      ctx.access?.refuse(asked.path);
-      return fail(REFUSED);
+    let real = asked.path;
+    if (ctx.access) {
+      const allowed = await ctx.access.check(asked.path, deadline);
+      if (allowed === undefined) {
+        ctx.access.refuse(asked.path);
+        return fail(ctx.access.refused);
+      }
+      real = allowed;
     }
     const s = httpSource({ path: real });
     if ('error' in s) return fail(s.error);

@@ -20,8 +20,10 @@
 //                    the user allowed (core 0.21.0; the panel shows them)
 //   POST /documents/expect  {path}: the relay saw Claude call the tool for this document
 //   POST /documents/folder  {folder}: an agent of Orca works in this folder
-//   POST /documents/allow {id}, /documents/remove {path}, /documents/cancel {id}: the user's
-//                    answers in the panel
+//   POST /documents/allow {id, folder?}, /documents/remove {path}, /documents/cancel {id}: the
+//                    user's answers in the panel (`folder`: one of the entry's `choices`)
+//   POST /documents/labels  {tab, section}: the panel's names in Orca's language, for the answer to
+//                    a refused call (core 0.22.0)
 //   POST /prefetch   {text, cwd?, session?}: queue the finished part of a reply, return at once
 //   POST /warm       starts the back end's server early
 //   POST /focus      {session}: this session goes first in the queue
@@ -112,8 +114,8 @@ export interface CoreOptions {
   env?: Record<string, string | undefined>;
   /** The settings file of the parallel test of a second model (`shadow.ts`); none: no test. */
   shadowFile?: string;
-  /** For tests: the home folder, and how long a document call waits for the relay. */
-  documents?: { home?: string; waitMs?: number };
+  /** For tests: the home folder, the folder for temporary files, and how long a document call waits for the relay. */
+  documents?: { home?: string; temp?: string; waitMs?: number };
   /** How long to wait for a core that still uses the data folder (tests). */
   lockWaitMs?: number;
   /** For tests of the parallel test. */
@@ -200,7 +202,7 @@ export async function startCore(cfg: Config, opts: CoreOptions): Promise<Core> {
     throw new Error(message);
   }
   try {
-    // Before the database is opened: a core before 0.20.1 takes no lock and may still serve the port.
+    // Before the database is opened: a core before 0.21.0 takes no lock and may still serve the port.
     const free = await canListen(cfg.port);
     if (!free.ok) {
       opts.log(`core cannot listen on ${cfg.port}: ${free.code}`);
@@ -478,9 +480,11 @@ function startLocked(cfg: Config, opts: CoreOptions, unlock: () => void): Promis
           }
           return send(res, 200, { ok: true });
         case '/documents/allow':
-          return send(res, 200, { result: access.approve(body?.id) });
+          return send(res, 200, { result: access.approve(body?.id, body?.folder) });
         case '/documents/remove':
           return send(res, 200, { result: access.revoke(body?.path) });
+        case '/documents/labels':
+          return access.name(body) ? send(res, 200, { ok: true }) : send(res, 400, { error: 'tab and section are required' });
         case '/documents/cancel':
           if (typeof body?.id !== 'string') return send(res, 400, { error: 'id is required' });
           return send(res, 200, { result: cancelDocuments(body.id) > 0 ? 'ok' : 'unknown' });

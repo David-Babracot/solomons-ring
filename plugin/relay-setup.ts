@@ -44,6 +44,8 @@ export interface RelayInstall {
   /** The path for Orca's Command setting. */
   path: string;
   detail?: string;
+  /** An older relay was there: chats that run now keep it until they end. */
+  replaced?: boolean;
 }
 
 /** File operations that a test can replace (a locked file cannot be made on purpose). */
@@ -102,6 +104,7 @@ export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
     }
     if (existsSync(files.sourceInstruction)) writeInstruction(files);
     if (existsSync(target) && sha256(target) === sha256(files.sourceExe)) return { status: 'current', path: target };
+    const replaced = existsSync(target);
     // A name of this worker run: two workers never share the staging file.
     const fresh = `${target}.${process.pid}.new`;
     copyFileSync(files.sourceExe, fresh);
@@ -116,7 +119,7 @@ export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
         // Already renamed into place.
       }
     }
-    return { status: 'installed', path: target };
+    return { status: 'installed', path: target, ...(replaced ? { replaced } : {}) };
   } catch (e) {
     return { status: 'failed', path: target, detail: (e as Error).message };
   }
@@ -206,6 +209,8 @@ export interface PluginState {
   autoDocuments: boolean;
   /** Orca's UI language, as the panel last reported it (the worker has no locale of its own). */
   locale: string;
+  /** When an update replaced the relay (epoch ms), until the user closes the notice (plugin 0.9.0). */
+  relayUpdatedAt?: number;
 }
 
 export const PLUGIN_STATE_FILE = 'plugin.json';
@@ -218,6 +223,7 @@ export function readPluginState(dataDir: string): PluginState {
     if (typeof raw.fold === 'boolean') state.fold = raw.fold;
     if (typeof raw.autoDocuments === 'boolean') state.autoDocuments = raw.autoDocuments;
     if (typeof raw.locale === 'string' && LOCALE_TAG.test(raw.locale)) state.locale = raw.locale;
+    if (typeof raw.relayUpdatedAt === 'number' && Number.isFinite(raw.relayUpdatedAt)) state.relayUpdatedAt = raw.relayUpdatedAt;
   } catch {
     // No file yet: the defaults.
   }

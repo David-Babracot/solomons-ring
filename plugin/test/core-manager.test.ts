@@ -218,6 +218,9 @@ test('status bar: the text and the tone follow the state, in the language of the
   // Step 5c: while paused, gray with the pause icon, and still the name.
   assert.deepEqual([paused.tone, paused.text, paused.icon], ['neutral', 'Solomon', 'pause']);
   assert.equal(statusOf({ kind: 'ready', health: core('1.0.0') }, t, { relayProblem: true }).tone, 'warning');
+  const updated = statusOf({ kind: 'ready', health: core('1.0.0') }, t, { relayUpdated: true });
+  assert.equal(updated.tone, 'warning');
+  assert.match(updated.tooltip, /Chats that were already open still use the older version/);
   // Not set up (core 0.12): a warning that says so, not green.
   const fresh = statusOf({ kind: 'ready', health: core('1.0.0', { translate_ready: false, not_ready: 'unconfigured', backend: { state: 'off', type: 'llama-server' } }) }, t);
   assert.equal(fresh.tone, 'warning');

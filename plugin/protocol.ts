@@ -40,8 +40,11 @@ export type TokenState = Record<'today' | 'last_7_days' | 'last_30_days', { rows
 /** The document tool, as the core reports it (core 0.21.0, `GET /documents`). */
 export interface DocumentState {
   running: { id: string; name: string; folder: string; running: boolean; done: number; total: number }[];
-  /** Refused documents that the user can allow: their folder, or only the file. */
-  blocked: { id: string; name: string; folder: string; scope: 'folder' | 'file' }[];
+  /**
+   * Refused documents that the user can allow: only the file, or one of `choices` (its folder, then
+   * the folders above it; core 0.22.0).
+   */
+  blocked: { id: string; name: string; folder: string; scope: 'folder' | 'file'; choices: string[] }[];
   /** Folders and files that the user allowed. */
   approved: string[];
   /** A permission could not be stored yet: it would change back with the next start of the core. */
@@ -96,6 +99,8 @@ export interface PanelState {
     problem: { at: number; kind: string; version: string } | null;
   };
   switches: { paused: boolean; fold: boolean; autoDocuments: boolean };
+  /** When an update replaced the relay, until the user closes the notice: open chats keep the old one. */
+  relayUpdatedAt: number | null;
   /** Null: the core does not run, or it is older than 0.21.0. */
   documents: DocumentState | null;
   /** Null: the core does not run, or it is older than 0.20.0. */

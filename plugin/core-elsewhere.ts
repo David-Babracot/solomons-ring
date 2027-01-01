@@ -1,5 +1,5 @@
 // Stops a core of our data folder that runs on another port than the settings name (plugin worker,
-// core 0.20.1). After a change of the port the old core would go on, and it holds the lock of the
+// core 0.21.0). After a change of the port the old core would go on, and it holds the lock of the
 // data folder, so the new one could not start.
 
 import { readFileSync } from 'node:fs';
@@ -52,7 +52,7 @@ export function holderOf(dataDir: string): string | undefined {
 }
 
 /**
- * `port`: the port of the settings now; `before`: earlier ports (a core before 0.20.1 writes no
+ * `port`: the port of the settings now; `before`: earlier ports (a core before 0.21.0 writes no
  * `core.json`). The reason when such a core runs on; nothing is stopped while the new port is in
  * use. A core that does not know our token belongs to another data folder and stays.
  */

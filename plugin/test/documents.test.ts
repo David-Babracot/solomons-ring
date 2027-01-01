@@ -46,6 +46,9 @@ test('documents: the folder of a launch, and answers of older cores', () => {
   assert.equal(documentState({ error: 'not found' }), null);
   assert.equal(documentState(undefined), null);
   assert.deepEqual(documentState({ running: [], blocked: [], approved: ['/a'], more: 1 }), { running: [], blocked: [], approved: ['/a'], unsaved: false, wrongPort: null });
+  // Before core 0.22.0 an entry had no folders to choose from.
+  const entry = { id: 'x', name: 'a.md', folder: '/a', scope: 'folder' };
+  assert.deepEqual(documentState({ running: [], blocked: [entry, { ...entry, choices: ['/a'] }], approved: [] })?.blocked.map((b) => b.choices), [[], ['/a']]);
   assert.equal(documentState({ running: [], blocked: [], approved: [] }, 9000)?.wrongPort, 9000);
   assert.deepEqual([{ status: 200, json: { result: 'ok' } }, { status: 200, json: { result: 'changed' } }, { status: 200, json: { result: 'x' } }, { status: 0, json: undefined }].map(problemOf), [null, 'changed', 'failed', 'failed']);
   const list = [{ path, hostId: null }, { path, hostId: 'local' }, { path, hostId: 'ssh:x' }, { path: 'relative' }, null];

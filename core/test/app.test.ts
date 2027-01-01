@@ -152,7 +152,7 @@ test('app: bad JSON is 400, a huge body is 413', async () => {
     assert.equal((await call(core.port, 'POST', '/translate', bearer(core.token), '{ text')).status, 400);
     const huge = JSON.stringify({ text: 'x'.repeat(5 * 1024 * 1024) });
     assert.equal((await call(core.port, 'POST', '/translate', bearer(core.token), huge)).status, 413);
-    // The same connection serves the next request (before core 0.20.1 it waited 6 s and failed).
+    // The same connection serves the next request (before core 0.21.0 it waited 6 s and failed).
     const agent = new Agent({ keepAlive: true, maxSockets: 1 });
     const sockets = new Set<unknown>();
     const send = (body: string, headers: Record<string, string | number> = {}) =>

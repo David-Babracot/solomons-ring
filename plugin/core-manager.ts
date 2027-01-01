@@ -49,7 +49,7 @@ export interface ManagerDeps {
   post(path: string, body: unknown): Promise<number>;
   /** Starts the core as a detached process with the owner and the API key in its environment. */
   spawnCore(): SpawnedCore | void;
-  /** Stops a core of our data folder on another port; the reason when it cannot (core 0.20.1). */
+  /** Stops a core of our data folder on another port; the reason when it cannot (core 0.21.0). */
   stopElsewhere?(): Promise<string | undefined>;
   /** Names a core that holds the data folder and does not answer. */
   holder?(): string | undefined;
@@ -221,7 +221,7 @@ export type StatusIcon = 'book' | 'pause' | 'warning' | 'error';
 export function statusOf(
   s: CoreState,
   t: Translate,
-  extra: { paused?: boolean; relayProblem?: boolean } = {},
+  extra: { paused?: boolean; relayProblem?: boolean; relayUpdated?: boolean } = {},
 ): { text: string; icon: StatusIcon; tone: 'neutral' | 'success' | 'warning' | 'danger'; tooltip: string } {
   const open = t('tip.open');
   if (s.kind === 'starting') return { text: t('status.starting'), icon: 'book', tone: 'neutral', tooltip: `${t('tip.starting')}\n${open}` };
@@ -236,10 +236,11 @@ export function statusOf(
   if (b.last_error && !notReady) lines.push(t('tip.lastError', { error: b.last_error }));
   if (h.settings?.problems?.length) lines.push(t('tip.problems', { count: h.settings.problems.length }));
   if (extra.relayProblem) lines.push(t('tip.relayProblem'));
+  if (extra.relayUpdated) lines.push(t('tip.relayUpdated'));
   if (s.note) lines.push(s.note);
   if (extra.paused) lines.unshift(t('tip.paused'));
   lines.push(open);
-  const warn = notReady || Boolean(b.last_error) || Boolean(h.settings?.problems?.length) || Boolean(s.note) || Boolean(extra.relayProblem);
+  const warn = notReady || Boolean(b.last_error) || Boolean(h.settings?.problems?.length) || Boolean(s.note) || Boolean(extra.relayProblem) || Boolean(extra.relayUpdated);
   if (extra.paused) return { text: t('status.paused'), icon: 'pause', tone: 'neutral', tooltip: lines.join('\n') };
   return { text: warn ? t('status.warn') : t('status.ready'), icon: warn ? 'warning' : 'book', tone: warn ? 'warning' : 'success', tooltip: lines.join('\n') };
 }

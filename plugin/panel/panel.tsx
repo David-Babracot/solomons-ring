@@ -74,6 +74,8 @@ const tab = atom<string | null>(null);
 const checkView = atom<CheckView>(EMPTY_VIEW);
 /** The period of the section "Tokens". */
 const period = atom<Period>('today');
+/** The folder that the user chose for a refused document (by its id); none: the one of the document. */
+const places = atom<Record<string, string>>({});
 
 const format = (text: string, vars: Record<string, string | number> = {}) =>
   text.replace(/\{(\w+)\}/g, (all, name: string) => (name in vars ? String(vars[name]) : all));
@@ -238,7 +240,7 @@ function headline(s: PanelState): { tone: Tone; key: string } {
   if (s.core.kind === 'starting') return { tone: 'neutral', key: 'head.starting' };
   if (s.switches.paused) return { tone: 'neutral', key: 'head.paused' };
   if (s.fresh || s.backend?.notReady) return { tone: 'warning', key: 'head.setup' };
-  if (f.translator !== 'success' || f.relay !== 'success' || s.seen.problem || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
+  if (f.translator !== 'success' || f.relay !== 'success' || s.seen.problem || s.relayUpdatedAt || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
   return { tone: 'success', key: 'head.ok' };
 }
 
@@ -475,6 +477,19 @@ function StatusTab({ s }: { s: PanelState }) {
             <Text size="sm">{t('problem.body', { kind: s.seen.problem.kind, version: s.seen.problem.version })}</Text>
             <Row>
               <Button size="sm" variant="outline" onPress={() => act('problem', async () => showState(await ask<PanelState>('sr.clearProblem')))}>
+                {t('problem.dismiss')}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {s.relayUpdatedAt ? (
+        <Callout tone="warning" icon="info" title={t('updated.title')}>
+          <Stack gap="sm">
+            <Text size="sm">{t('updated.body', { time: new Date(s.relayUpdatedAt).toLocaleString(env.locale, { dateStyle: 'medium', timeStyle: 'short' }) })}</Text>
+            <Row>
+              <Button size="sm" variant="outline" onPress={() => act('updated', async () => showState(await ask<PanelState>('sr.relayNotice')))}>
                 {t('problem.dismiss')}
               </Button>
             </Row>
@@ -829,16 +844,48 @@ function TokenSection({ s }: { s: PanelState }) {
   );
 }
 
+interface DocumentInput {
+  cancel?: string;
+  allow?: string;
+  /** With `allow`: the folder of the document or one above it. */
+  folder?: string;
+  remove?: string;
+}
+
+/** A refused document: what the user allows is named with its full path above the button. */
+function BlockedDocument({ b, button }: { b: NonNullable<PanelState['documents']>['blocked'][number]; button: (label: string, input: DocumentInput) => unknown }) {
+  const chosen = read(places)[b.id];
+  // The list may have changed since the choice.
+  const place = b.choices.includes(chosen) ? chosen : (b.choices[0] ?? b.folder);
+  return (
+    <Stack gap="xs">
+      <Text size="sm">{t('docs.blocked', { name: b.name })}</Text>
+      <Text size="xs" muted>{b.folder}</Text>
+      {b.scope === 'folder' && b.choices.length > 1 ? (
+        <Select
+          label={t('docs.place')}
+          value={place}
+          // Only the names: in a narrow panel, the full paths would all look the same.
+          options={b.choices.map((p) => ({ value: p, label: fileName(p) || p }))}
+          onChange={(v) => update(places, (all) => ({ ...all, [b.id]: v }))}
+        />
+      ) : null}
+      {b.scope === 'folder' ? <Text size="sm">{t('docs.place.note', { path: place })}</Text> : null}
+      {button(t(b.scope === 'folder' ? 'docs.allow.folder' : 'docs.allow.file'), { allow: b.id, ...(b.scope === 'folder' && b.choices.length > 0 ? { folder: place } : {}) }) as never}
+    </Stack>
+  );
+}
+
 /** The document tool (core 0.21.0): runs to stop, refused documents to allow, permissions to take back. */
 function DocumentSection({ s }: { s: PanelState }) {
   const d = s.documents;
-  const send = (input: { cancel?: string; allow?: string; remove?: string }) =>
+  const send = (input: DocumentInput) =>
     act('documents', async () => {
       const r = await ask<DocumentAnswer>('sr.documents', input);
       showState(r.state);
       if (r.problem) flash('documents', t(`docs.problem.${r.problem}`), 'danger');
     });
-  const button = (label: string, input: { cancel?: string; allow?: string; remove?: string }) => (
+  const button = (label: string, input: DocumentInput) => (
     <Row>
       <Button size="sm" variant="outline" disabled={read(busy) !== null} onPress={() => void send(input)}>
         {label}
@@ -861,12 +908,9 @@ function DocumentSection({ s }: { s: PanelState }) {
               {button(t('docs.cancel'), { cancel: r.id })}
             </Stack>
           ))}
+          {d.blocked.length === 0 ? <Text size="sm" muted>{t('docs.howTo')}</Text> : null}
           {d.blocked.map((b) => (
-            <Stack key={b.id} gap="xs">
-              <Text size="sm">{t('docs.blocked', { name: b.name })}</Text>
-              <Text size="xs" muted>{b.folder}</Text>
-              {button(t(b.scope === 'folder' ? 'docs.allow.folder' : 'docs.allow.file'), { allow: b.id })}
-            </Stack>
+            <BlockedDocument key={b.id} b={b} button={button} />
           ))}
           {d.approved.map((p) => (
             <Stack key={p} gap="xs">

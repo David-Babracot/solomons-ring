@@ -1,4 +1,4 @@
-// Core 0.20.1: one core for one data folder, and the worker stops a core on the port of the
+// Core 0.21.0: one core for one data folder, and the worker stops a core on the port of the
 // settings before. Real cores: in this process, and as processes of their own.
 
 import assert from 'node:assert/strict';
@@ -115,7 +115,7 @@ test('elsewhere: the core on the earlier port stops, from core.json or from the 
     const dir = folder();
     const exits: number[] = [];
     const old = await begin(dir, 0, exits);
-    // A core before 0.20.1 writes no core.json.
+    // A core before 0.21.0 writes no core.json.
     if (known === 'worker') rmSync(join(dir, RUNNING_FILE));
     const logs: string[] = [];
     assert.equal(await stopCoresElsewhere({ dataDir: dir, port: 0, before: known === 'worker' ? [old.port] : [], log: (m) => logs.push(m) }), undefined);

@@ -20,6 +20,7 @@ test('relay setup: first copy, then nothing while the version is the same', () =
   const { files } = world();
   const first = installRelay(files);
   assert.equal(first.status, 'installed');
+  assert.equal(first.replaced, undefined, 'no chat can run with an older relay');
   assert.equal(first.path, join(files.binDir, RELAY_EXE));
   assert.equal(readFileSync(first.path, 'utf8'), 'relay v1');
   assert.equal(readFileSync(join(files.binDir, INSTRUCTION), 'utf8'), 'Reply in English.');
@@ -31,7 +32,8 @@ test('relay setup: a new version replaces the copy; a copy in use is renamed and
   const { files } = world();
   installRelay(files);
   writeFileSync(files.sourceExe, 'relay v2');
-  assert.equal(installRelay(files).status, 'installed');
+  assert.deepEqual(installRelay(files), { status: 'installed', path: join(files.binDir, RELAY_EXE), replaced: true });
+  assert.equal(installRelay(files).replaced, undefined);
   assert.equal(readFileSync(join(files.binDir, RELAY_EXE), 'utf8'), 'relay v2');
 
   // A running chat holds the file: deleting it or replacing it fails, renaming it works (Windows).
@@ -123,6 +125,11 @@ test('plugin state: defaults, round trip, and a write only on change', () => {
   assert.deepEqual(readPluginState(dir), { paused: false, fold: true, autoDocuments: true, locale: 'en' });
   writePluginState(dir, { paused: true, fold: true, autoDocuments: false, locale: 'ja' });
   assert.deepEqual(readPluginState(dir), { paused: true, fold: true, autoDocuments: false, locale: 'ja' });
+  // The notice after an update stays until the user closes it.
+  writePluginState(dir, { ...readPluginState(dir), relayUpdatedAt: 5 });
+  assert.equal(readPluginState(dir).relayUpdatedAt, 5);
+  writeFileSync(join(dir, 'plugin.json'), '{"relayUpdatedAt":"x"}');
+  assert.equal('relayUpdatedAt' in readPluginState(dir), false);
   const f = join(dir, 'x.txt');
   assert.equal(writeIfChanged(f, 'a'), true);
   assert.equal(writeIfChanged(f, 'a'), false);

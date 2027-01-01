@@ -6,6 +6,10 @@
 //   the relay names it), of a terminal agent or of a workspace (the plugin worker reports them), or
 // - the user allowed it in the panel.
 // The home folder and everything above it never count as a folder of work: too much lies in them.
+// The system's folder for temporary files neither: only programs and test runs work there.
+//
+// A refused document is kept in `documents.json` for a week (core 0.22.0), so the panel can still
+// offer it after the core started again. The user allows its folder, or once a folder above it.
 //
 // Two steps: the name that the caller gives must belong to such a place before the disk is touched
 // (so an unknown caller learns nothing about files, and on Windows no network drive is asked);
@@ -16,13 +20,25 @@
 
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 
 export const DOCUMENTS_FILE = 'documents.json';
 
-export const REFUSED =
-  'this document is not in a folder where Orca runs an agent, so it is not translated. The user can allow it: open the Solomon\'s Ring panel in Orca, tab "Manage", section "Documents", and allow the file or its folder; then call translate_document again.';
+/** The names on the user's screen: the panel is in Orca's language, which only the worker knows. */
+export interface PanelLabels {
+  tab: string;
+  section: string;
+}
+const ENGLISH: PanelLabels = { tab: 'Manage', section: 'Documents' };
+
+/** The same for every refused document, whether it exists or not. */
+export const refusal = ({ tab, section }: PanelLabels = ENGLISH): string =>
+  'this document is not in a folder where Orca runs an agent, and no Claude chat announced it, so it is not translated. ' +
+  "If this is a Claude chat that was already open when Solomon's Ring was updated, that is the cause: the chat still uses the older version, which cannot announce documents. The user can continue in a new chat, where the documents that Claude translates need no permission. " +
+  `Or the user can allow the document: open the Solomon's Ring panel in Orca, tab "${tab}", section "${section}". The document is in the list there, and the user can allow its folder or a folder above it; then call translate_document again. ` +
+  'Tell the user these two names exactly as they are written here, without a translation: they are the labels on the screen.';
+export const REFUSED = refusal();
 
 const DAY = 24 * 60 * 60_000;
 /** A folder that no agent used for this long is forgotten. */
@@ -30,6 +46,10 @@ const FOLDER_DAYS = 30;
 const MAX_FOLDERS = 500;
 const MAX_EXPECTED = 500;
 const MAX_BLOCKED = 5;
+/** A refused document leaves the list after this time. */
+const BLOCKED_DAYS = 7;
+const MAX_PATH = 4096;
+const MAX_LABEL = 100;
 /** The relay sees the tool call and tells the core at about the time when Claude makes it. */
 const EXPECT_WAIT_MS = 3000;
 
@@ -71,6 +91,14 @@ export interface BlockedDocument {
   folder: string;
   /** What the user allows: the folder, or only this file when the folder holds the home folder. */
   scope: 'folder' | 'file';
+  /** The folders that the user can allow: the one of the document first, then those above it. */
+  choices: string[];
+}
+
+interface Blocked extends BlockedDocument {
+  path: string;
+  as: string;
+  at: number;
 }
 
 /** A place that the user allowed: its real path, and the name by which it was asked for. */
@@ -79,48 +107,76 @@ interface Approved {
   as: string;
 }
 
+const validLabel = (v: unknown): v is string => typeof v === 'string' && v.trim() !== '' && v.length <= MAX_LABEL && !/[\u0000-\u001f]/.test(v);
+const validLabels = (v: any): v is PanelLabels => validLabel(v?.tab) && validLabel(v?.section);
+
 /** `changed`: the entry leads to another place than the panel showed, and shows it now. */
 export type Decision = 'ok' | 'changed' | 'unknown' | 'not-saved';
 
 export class DocAccess {
   private file: string;
   private homes: string[];
+  private temps: string[];
   private waitMs: number;
   /** Folders of work, by their given and their real name, and when an agent used them last. */
   private folders = new Map<string, number>();
   private approved: Approved[] = [];
   /** Documents that the relay announced: the real path, the given name, and until when. */
   private expected = new Map<string, { as: string; until: number }>();
-  private blocked: Array<BlockedDocument & { path: string; as: string }> = [];
+  private blocked: Blocked[] = [];
+  private labels: PanelLabels = ENGLISH;
   private waiting = new Set<() => void>();
   private log: (msg: string) => void;
   private unsaved = false;
 
-  constructor(dataDir: string, log: (msg: string) => void, opts: { home?: string; waitMs?: number } = {}) {
+  constructor(dataDir: string, log: (msg: string) => void, opts: { home?: string; temp?: string; waitMs?: number } = {}) {
     this.file = join(dataDir, DOCUMENTS_FILE);
     this.log = log;
     const home = resolve(opts.home ?? homedir());
     this.homes = [home, realOf(home)];
+    // Empty (tests): no folder counts as temporary.
+    const temp = opts.temp ?? tmpdir();
+    this.temps = temp === '' ? [] : [resolve(temp), realOf(temp)];
     this.waitMs = opts.waitMs ?? EXPECT_WAIT_MS;
     try {
       const raw = JSON.parse(readFileSync(this.file, 'utf8'));
-      for (const [k, v] of Object.entries(raw.folders ?? {})) if (typeof v === 'number' && localPath(k) && this.usable(k)) this.folders.set(k, v);
+      for (const [k, v] of Object.entries(raw.folders ?? {})) if (typeof v === 'number' && localPath(k) && this.ofWork(k)) this.folders.set(k, v);
       for (const a of Array.isArray(raw.approved) ? raw.approved : []) if (typeof a?.path === 'string' && typeof a.as === 'string' && localPath(a.path)) this.approved.push({ path: a.path, as: a.as });
+      if (validLabels(raw.labels)) this.labels = { tab: raw.labels.tab, section: raw.labels.section };
+      // The newest is first in the file, and `block` puts each one in front.
+      for (const b of (Array.isArray(raw.blocked) ? raw.blocked.slice(0, MAX_BLOCKED) : []).reverse()) {
+        if (typeof b?.path === 'string' && typeof b.as === 'string' && typeof b.at === 'number' && [b.path, b.as].every((p) => p.length <= MAX_PATH && localPath(p))) this.block(resolve(b.path), resolve(b.as), b.at);
+      }
     } catch {
       // No file yet.
     }
   }
 
-  /** A folder of work: not the home folder, nothing above it, no root. */
+  /** A folder that may be allowed as a whole: not the home folder, nothing above it, no root. */
   private usable(folder: string): boolean {
     return isAbsolute(folder) && parse(folder).root !== folder && !this.homes.some((h) => inside(folded(h), folded(folder)));
+  }
+
+  /** A folder of work: also not the system's folder for temporary files, nor anything in it. */
+  private ofWork(folder: string): boolean {
+    return this.usable(folder) && !this.temps.some((t) => inside(folded(folder), folded(t)));
+  }
+
+  /**
+   * The folders that the user can allow for a document in `folder`: this one, then those above it.
+   * A folder directly under `/` (`/Volumes`, `/private`) is too much to be offered as one above.
+   */
+  private choices(folder: string): string[] {
+    const list: string[] = [];
+    for (let f = folder; this.usable(f) && (f === folder || parse(f).root !== '/' || dirname(f) !== '/'); f = dirname(f)) list.push(f);
+    return list;
   }
 
   private save(): boolean {
     try {
       mkdirSync(dirname(this.file), { recursive: true });
       const tmp = `${this.file}.${process.pid}.tmp`;
-      writeFileSync(tmp, JSON.stringify({ folders: Object.fromEntries(this.folders), approved: this.approved }), { encoding: 'utf8', mode: 0o600 });
+      writeFileSync(tmp, JSON.stringify({ folders: Object.fromEntries(this.folders), approved: this.approved, blocked: this.blocked.map(({ path, as, at }) => ({ path, as, at })), labels: this.labels }), { encoding: 'utf8', mode: 0o600 });
       renameSync(tmp, this.file);
       this.unsaved = false;
     } catch (e) {
@@ -141,18 +197,19 @@ export class DocAccess {
 
   /** An agent of Orca works in this folder. */
   learn(folder: unknown): void {
-    if (typeof folder !== 'string' || !localPath(folder) || folder.length > 4096) return;
+    if (typeof folder !== 'string' || !localPath(folder) || folder.length > MAX_PATH) return;
     const given = resolve(folder);
     const now = Date.now();
     const known = this.folders.get(given);
     // Every request of the relay names its folder: only the first one of a day changes the file.
-    if ((known !== undefined && now - known < DAY) || !this.usable(given)) return;
+    if ((known !== undefined && now - known < DAY) || !this.ofWork(given)) return;
     const real = realOf(given);
-    if (!localPath(real) || !this.usable(real)) return;
+    if (!localPath(real) || !this.ofWork(real)) return;
     for (const f of new Set([given, real])) this.folders.set(f, now);
     for (const [f, at] of this.folders) if (now - at > FOLDER_DAYS * DAY) this.folders.delete(f);
     const old = [...this.folders].sort((a, b) => a[1] - b[1]);
     for (const [f] of old.slice(0, Math.max(0, old.length - MAX_FOLDERS))) this.folders.delete(f);
+    this.prune();
     this.save();
     this.wake();
   }
@@ -202,7 +259,10 @@ export class DocAccess {
     const until = Math.min(latest, Date.now() + this.waitMs);
     for (;;) {
       const real = this.find(path);
-      if (real !== undefined) return real;
+      if (real !== undefined) {
+        this.served(path);
+        return real;
+      }
       const left = until - Date.now();
       if (left <= 0) return undefined;
       await new Promise<void>((done) => {
@@ -224,33 +284,82 @@ export class DocAccess {
 
   /** Remembers a refused document, so that the user can allow it in the panel. No look at the disk. */
   refuse(path: string): void {
-    this.block(resolve(path), resolve(path));
     this.log('a document outside the known folders was refused');
+    const p = resolve(path);
+    if (p.length > MAX_PATH) return;
+    const [newest] = this.blocked;
+    this.block(p, p);
+    // A caller that asks for the same document again and again does not write the file each time.
+    if (newest?.path !== p || Date.now() - newest.at > DAY) this.save();
   }
 
-  private block(path: string, as: string): void {
+  private block(path: string, as: string, at = Date.now()): void {
     const folder = dirname(path);
     const scope = this.usable(folder) ? 'folder' : 'file';
     const id = createHash('sha256').update(folded(scope === 'folder' ? folder : path)).digest('hex').slice(0, 16);
-    this.blocked = [{ id, name: basename(path), folder, scope, path, as } as const, ...this.blocked.filter((b) => b.id !== id)].slice(0, MAX_BLOCKED);
+    const entry: Blocked = { id, name: basename(path), folder, scope, choices: this.choices(folder), path, as, at };
+    this.blocked = [entry, ...this.blocked.filter((b) => b.id !== id && Date.now() - b.at <= BLOCKED_DAYS * DAY)].slice(0, MAX_BLOCKED);
   }
 
-  /** The user's answer in the panel. A link that leads elsewhere is shown with its target first. */
-  approve(id: unknown): Decision {
+  /** Refused documents that are allowed by now leave the list. */
+  private prune(): void {
+    this.blocked = this.blocked.filter((b) => this.find(b.path) === undefined);
+  }
+
+  /** This document is translated now, for example in a new chat: it is no longer a refused one. */
+  private served(path: string): void {
+    const p = folded(resolve(path));
+    const left = this.blocked.filter((b) => folded(b.path) !== p && folded(b.as) !== p);
+    if (left.length === this.blocked.length) return;
+    this.blocked = left;
+    this.save();
+  }
+
+  /** The panel's names of its tab and its section, for the answer to a refused call. */
+  name(labels: unknown): boolean {
+    if (!validLabels(labels)) return false;
+    if (labels.tab !== this.labels.tab || labels.section !== this.labels.section) {
+      this.labels = { tab: labels.tab, section: labels.section };
+      this.save();
+    }
+    return true;
+  }
+
+  /** The answer to a refused call. */
+  get refused(): string {
+    return refusal(this.labels);
+  }
+
+  /**
+   * The user's answer in the panel: the folder of the document, or `folder`, one of its `choices`.
+   * A link that leads elsewhere is shown with its target first.
+   */
+  approve(id: unknown, folder?: unknown): Decision {
     const b = this.blocked.find((x) => x.id === id);
     if (!b) return 'unknown';
+    const up = folder === undefined ? 0 : b.choices.indexOf(folder as string);
+    // A folder that the panel did not show is never allowed.
+    if (up < 0) return 'unknown';
     const real = realOf(b.path);
     this.blocked = this.blocked.filter((x) => x !== b);
-    if (!localPath(real)) return 'unknown';
+    if (!localPath(real)) {
+      this.save();
+      return 'unknown';
+    }
     if (folded(real) !== folded(b.path)) {
       this.block(real, b.as);
+      this.save();
       return 'changed';
     }
     // The other name of the folder counts only when it is a folder of work itself, not the home folder
     // in which a link to one file lies.
     const as = dirname(b.as);
-    const place = b.scope === 'folder' ? { path: dirname(real), as: this.usable(as) && realOf(as) === dirname(real) ? as : dirname(real) } : { path: real, as: b.as };
+    // The same number of steps up in the real path, which the disk may spell with other capitals.
+    const target = b.scope === 'folder' ? this.choices(dirname(real))[up] : real;
+    if (target === undefined) return 'unknown';
+    const place = b.scope === 'folder' ? { path: target, as: this.usable(as) && realOf(as) === dirname(real) && !inside(as, target) ? as : target } : { path: real, as: b.as };
     this.approved = [...this.approved.filter((a) => a.path !== place.path || a.as !== place.as), place];
+    this.prune();
     const saved = this.save();
     this.wake();
     return saved ? 'ok' : 'not-saved';
@@ -265,6 +374,6 @@ export class DocAccess {
   }
 
   state(): { blocked: BlockedDocument[]; approved: string[]; unsaved: boolean } {
-    return { unsaved: this.unsaved, blocked: this.blocked.map(({ path: _path, as: _as, ...b }) => b), approved: [...new Set(this.approved.map((a) => a.path))].sort() };
+    return { unsaved: this.unsaved, blocked: this.blocked.filter((b) => Date.now() - b.at <= BLOCKED_DAYS * DAY).map(({ path: _path, as: _as, at: _at, ...b }) => b), approved: [...new Set(this.approved.map((a) => a.path))].sort() };
   }
 }

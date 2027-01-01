@@ -38,7 +38,7 @@ async function world(waitMs = 0) {
   mkdirSync(home);
   const dataDir = join(root, 'data');
   const begin = () =>
-    startCore({ ...loadConfig({ SOLOMONS_RING_DATA: dataDir, SOLOMONS_RING_PLAMO_URL: 'http://127.0.0.1:1' }), port: 0, commonGlossary: join(root, 'none.txt') }, { log: () => {}, backend, documents: { home, waitMs } });
+    startCore({ ...loadConfig({ SOLOMONS_RING_DATA: dataDir, SOLOMONS_RING_PLAMO_URL: 'http://127.0.0.1:1' }), port: 0, commonGlossary: join(root, 'none.txt') }, { log: () => {}, backend, documents: { temp: '', home, waitMs } });
   let core: Core = await begin();
   const post = async (path: string, body: unknown, token = true) => {
     const r = await fetch(`http://127.0.0.1:${core.port}${path}`, {
@@ -123,7 +123,7 @@ test('access: a document that the relay announced, also when the announcement co
     await w.post('/documents/expect', { path: file });
     assert.match(await answer, /1 translated/);
     // Only this document, not its folder.
-    const other = new DocAccess(join(w.root, 'other'), () => {}, { home: w.home, waitMs: 0 });
+    const other = new DocAccess(join(w.root, 'other'), () => {}, { temp: '', home: w.home, waitMs: 0 });
     other.expect(file);
     assert.deepEqual([await other.check(file), await other.check(doc(w.home, 'b.md'))], [file, undefined]);
   } finally {
@@ -185,11 +185,11 @@ test('access: folders are forgotten after 30 days, and a broken file is no probl
   const [old, fresh] = [doc(join(dir, 'old')), doc(join(dir, 'fresh'))];
   const day = 24 * 60 * 60_000;
   writeFileSync(join(dir, DOCUMENTS_FILE), JSON.stringify({ folders: { [dirname(old)]: Date.now() - 31 * day, [dirname(fresh)]: Date.now() - 29 * day, '/': Date.now(), x: 'y' }, approved: [5, { path: 'relative', as: 'x' }] }));
-  const a = new DocAccess(dir, () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const a = new DocAccess(dir, () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   assert.deepEqual([await a.check(old), await a.check(fresh)], [undefined, fresh]);
   assert.deepEqual(a.state().approved, []);
   writeFileSync(join(dir, DOCUMENTS_FILE), 'broken');
-  assert.equal(await new DocAccess(dir, () => {}, { home: join(dir, 'home'), waitMs: 0 }).check(fresh), undefined);
+  assert.equal(await new DocAccess(dir, () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 }).check(fresh), undefined);
 });
 
 /** A tool whose translator waits at a gate, so that no test depends on the speed of the computer. */
@@ -258,7 +258,7 @@ test('access: a file that is replaced between the permission and the reading is 
   const [work, secret] = [join(dir, 'work'), doc(join(dir, 'secret'))];
   const [first, file] = [doc(work, 'first.md'), doc(work)];
   writeFileSync(first, 'Wait here.\n');
-  const access = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const access = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   access.learn(work);
   const g = gated();
   await g.call({ path: first }, { access });
@@ -282,7 +282,7 @@ test('access: a refused folder that is a link shows its target before it can be 
   const dir = tmp();
   const secret = doc(join(dir, 'secret'));
   symlinkSync(dirname(secret), join(dir, 'harmless'));
-  const a = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const a = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   const asked = join(dir, 'harmless', 'a.md');
   assert.equal(await a.check(asked), undefined);
   a.refuse(asked);
@@ -293,7 +293,7 @@ test('access: a refused folder that is a link shows its target before it can be 
   assert.deepEqual([real.folder, a.state().approved, await a.check(asked)], [dirname(secret), [], undefined]);
   assert.equal(a.approve(real.id), 'ok');
   // By both names, also after a restart.
-  const again = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const again = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   assert.deepEqual([await again.check(asked), await again.check(secret)], [secret, secret]);
 });
 
@@ -302,7 +302,7 @@ test('access: a permission that cannot be stored is reported, and stored later',
   const data = join(dir, 'data');
   mkdirSync(data);
   const file = doc(join(dir, 'x'));
-  const open = () => new DocAccess(data, () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const open = () => new DocAccess(data, () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   const a = open();
   a.refuse(file);
   assert.equal(a.approve(a.state().blocked[0].id), 'ok');
@@ -316,7 +316,7 @@ test('access: a permission that cannot be stored is reported, and stored later',
 
 test('access: the wait for the permission is a part of the wait of the call', async () => {
   const dir = tmp();
-  const access = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 60_000 });
+  const access = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 60_000 });
   // Without the common limit this call would wait a minute.
   assert.equal(await gated().call({ path: doc(join(dir, 'x')) }, { access, waitMs: 20 }), REFUSED);
 });
@@ -367,7 +367,7 @@ test('access: a copy that is a link is refused; names that differ only in case a
   const secret = join(dir, 'secret.md');
   writeFileSync(secret, '<!-- solomons-ring: from a.md; lang: ja; chunks: 000000000000 -->\nSECRET\n');
   symlinkSync(secret, join(dir, 'work', 'a.ja.md'));
-  const access = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const access = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   access.learn(join(dir, 'work'));
   assert.match(await gated().call({ path: file }, { access, waitMs: 60_000 }), /a\.ja\.md is a link/);
   assert.match(readFileSync(secret, 'utf8'), /SECRET/);
@@ -394,7 +394,7 @@ test('access: a link to one file in the home folder never opens the home folder'
   const home = join(dir, 'home');
   const file = doc(join(home, 'notes'));
   symlinkSync(file, join(home, 'shortcut.md'));
-  const a = new DocAccess(join(dir, 'data'), () => {}, { home, waitMs: 0 });
+  const a = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home, waitMs: 0 });
   a.refuse(join(home, 'shortcut.md'));
   assert.equal(a.approve(a.state().blocked[0].id), 'changed');
   assert.equal(a.approve(a.state().blocked[0].id), 'ok');
@@ -409,7 +409,7 @@ test('access: a replaced file tells nothing about its new target, not even its s
   writeFileSync(first, 'Wait here.\n');
   const big = join(dir, 'big.md');
   writeFileSync(big, 'x'.repeat(6 * 1024 * 1024));
-  const access = new DocAccess(join(dir, 'data'), () => {}, { home: join(dir, 'home'), waitMs: 0 });
+  const access = new DocAccess(join(dir, 'data'), () => {}, { temp: '', home: join(dir, 'home'), waitMs: 0 });
   access.learn(work);
   const g = gated();
   await g.call({ path: first }, { access });
@@ -420,4 +420,180 @@ test('access: a replaced file tells nothing about its new target, not even its s
   g.open();
   assert.match(await result, /was moved or replaced/);
   assert.match(await g.call({ path: big }, { waitMs: 60_000 }), /larger than 5 MB/);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Core 0.22.0: feedback of 2026-12-31 (a chat with an older relay, and a panel without a button)
+// ---------------------------------------------------------------------------------------------
+
+/** A folder with a home folder in it, and an access store that can be opened again. */
+function store() {
+  const dir = tmp();
+  const home = join(dir, 'home');
+  const open = (more: { temp?: string } = {}) => new DocAccess(join(dir, 'data'), () => {}, { temp: '', home, waitMs: 0, ...more });
+  const saved = () => JSON.parse(readFileSync(join(dir, 'data', DOCUMENTS_FILE), 'utf8'));
+  return { dir, home, open, saved };
+}
+
+test('refused: the entry is still there after a restart of the core, and its button works', async () => {
+  const w = await world();
+  try {
+    const [first, second] = [doc(join(w.home, 'one')), doc(join(w.home, 'two'))];
+    for (const p of [first, second]) await w.tool({ path: p });
+    const before = (await w.state()).blocked;
+    await w.restart();
+    const after = (await w.state()).blocked;
+    assert.deepEqual(after, before, 'the same entries in the same order');
+    assert.deepEqual(after.map((b: any) => b.folder), [dirname(second), dirname(first)]);
+    assert.equal((await w.post('/documents/allow', { id: after[1].id })).json.result, 'ok');
+    assert.match(await w.tool({ path: first }), /1 translated/);
+    await w.restart();
+    assert.deepEqual((await w.state()).blocked.map((b: any) => b.folder), [dirname(second)], 'an allowed one does not come back');
+  } finally {
+    w.core.close('test');
+  }
+});
+
+test('refused: the user allows a folder above the document once, for all projects in it', async () => {
+  const w = await world();
+  try {
+    const developer = join(w.home, 'Developer');
+    const file = doc(join(developer, 'design', 'proposals'));
+    const other = doc(join(developer, 'other'));
+    for (const p of [other, file]) assert.equal(await w.tool({ path: p }), REFUSED);
+    const entry = (await w.state()).blocked.find((b: any) => b.folder === dirname(file));
+    // Up to the home folder, which is never offered.
+    assert.deepEqual(entry.choices, [dirname(file), join(developer, 'design'), developer]);
+    for (const folder of [w.home, w.root, '/', join(w.home, 'secret'), 5, null]) {
+      assert.equal((await w.post('/documents/allow', { id: entry.id, folder })).json.result, 'unknown', String(folder));
+    }
+    assert.deepEqual((await w.state()).approved, [], 'a folder that the panel did not show is not allowed');
+    assert.equal((await w.post('/documents/allow', { id: entry.id, folder: developer })).json.result, 'ok');
+    const s = await w.state();
+    // The other refused document lies in this folder too, so it leaves the list.
+    assert.deepEqual([s.approved, s.blocked], [[developer], []]);
+    for (const p of [file, other, doc(join(developer, 'new project'))]) assert.match(await w.tool({ path: p }), /1 translated/);
+    assert.equal(await w.tool({ path: doc(join(w.home, 'Developer-private')) }), REFUSED);
+  } finally {
+    w.core.close('test');
+  }
+});
+
+test('refused: a folder above a link is the one above its target; the name of the link works too', { skip: process.platform === 'win32' }, async () => {
+  const s = store();
+  const secret = doc(join(s.dir, 'real', 'deep'));
+  mkdirSync(join(s.dir, 'links'));
+  symlinkSync(dirname(secret), join(s.dir, 'links', 'short'));
+  const a = s.open();
+  const asked = join(s.dir, 'links', 'short', 'a.md');
+  a.refuse(asked);
+  const [shown] = a.state().blocked;
+  // The choice of the first list would allow the folder of the link: the target is shown first.
+  assert.equal(a.approve(shown.id, join(s.dir, 'links')), 'changed');
+  assert.deepEqual(a.state().approved, []);
+  const [real] = a.state().blocked;
+  assert.deepEqual(real.choices.slice(0, 2), [dirname(secret), join(s.dir, 'real')]);
+  assert.equal(a.approve(real.id, join(s.dir, 'real')), 'ok');
+  assert.deepEqual(a.state().approved, [join(s.dir, 'real')]);
+  for (const x of [a, s.open()]) assert.deepEqual([await x.check(asked), await x.check(secret)], [secret, secret]);
+  assert.equal(await a.check(doc(join(s.dir, 'links'), 'b.md')), undefined);
+});
+
+test('refused: a folder directly under the root is offered only for its own documents', { skip: process.platform === 'win32' }, () => {
+  const a = store().open();
+  a.refuse('/Volumes/disk/work/a.md');
+  a.refuse('/work/a.md');
+  assert.deepEqual(a.state().blocked.map((b) => b.choices), [['/work'], ['/Volumes/disk/work', '/Volumes/disk']]);
+});
+
+test('refused: a document that is translated by now leaves the list, also in the file', async () => {
+  const s = store();
+  const [file, later] = [doc(join(s.dir, 'x')), doc(join(s.dir, 'y'))];
+  const a = s.open();
+  for (const p of [file, later]) a.refuse(p);
+  // A new chat announces it.
+  a.expect(file);
+  assert.equal(await a.check(file), file);
+  assert.deepEqual(a.state().blocked.map((b) => b.folder), [dirname(later)]);
+  // An agent works in the folder of the other one.
+  a.learn(dirname(later));
+  assert.deepEqual([a.state().blocked, s.saved().blocked, s.open().state().blocked], [[], [], []]);
+});
+
+test('refused: the list keeps five entries for a week, and ignores what is no local path', () => {
+  const s = store();
+  const a = s.open();
+  for (let i = 0; i < 7; i++) a.refuse(join(s.dir, `p${i}`, 'a.md'));
+  a.refuse(join(s.dir, 'x'.repeat(5000), 'a.md'));
+  assert.deepEqual(a.state().blocked.map((b) => b.folder), [6, 5, 4, 3, 2].map((i) => join(s.dir, `p${i}`)));
+  const day = 24 * 60 * 60_000;
+  const entry = (name: string, at: unknown) => ({ path: join(s.dir, name, 'a.md'), as: join(s.dir, name, 'a.md'), at });
+  writeFileSync(
+    join(s.dir, 'data', DOCUMENTS_FILE),
+    JSON.stringify({ blocked: [entry('new', Date.now() - 6 * day), entry('old', Date.now() - 8 * day), entry('bad', 'x'), { path: 'relative', as: 'relative', at: Date.now() }, 5, null] }),
+  );
+  assert.deepEqual(s.open().state().blocked.map((b) => b.folder), [join(s.dir, 'new')]);
+});
+
+test('refused: the answer names the cause, and the tab and the section as the panel shows them', async () => {
+  const w = await world();
+  try {
+    const file = doc(join(w.home, 'x'));
+    assert.match(REFUSED, /already open when Solomon's Ring was updated[\s\S]*new chat[\s\S]*tab "Manage", section "Documents"/);
+    for (const bad of [{}, { tab: 'a' }, { tab: '', section: 'b' }, { tab: 'a\nb', section: 'b' }, { tab: 'x'.repeat(101), section: 'b' }, { tab: 1, section: 2 }]) {
+      assert.equal((await w.post('/documents/labels', bad)).status, 400);
+    }
+    assert.equal((await w.post('/documents/labels', { tab: 'x', section: 'y' }, false)).status, 401);
+    assert.equal(await w.tool({ path: file }), REFUSED);
+    assert.equal((await w.post('/documents/labels', { tab: '管理', section: '文書' })).status, 200);
+    assert.match(await w.tool({ path: file }), /tab "管理", section "文書"/);
+    await w.restart();
+    assert.match(await w.tool({ path: file }), /tab "管理", section "文書"/, 'also before the worker sends them again');
+    // The same answer for a file that does not exist.
+    assert.equal(await w.tool({ path: join(w.home, 'x', 'missing.md') }), await w.tool({ path: file }));
+  } finally {
+    w.core.close('test');
+  }
+});
+
+test('access: the folder for temporary files is no folder of work, also from an older file', async () => {
+  const s = store();
+  const temp = join(s.dir, 'temp');
+  const [inTemp, work] = [doc(join(temp, 'run1')), doc(join(s.dir, 'work'))];
+  const older = s.open();
+  for (const p of [inTemp, work]) older.learn(dirname(p));
+  assert.equal(await older.check(inTemp), inTemp);
+  const a = s.open({ temp });
+  assert.deepEqual([await a.check(inTemp), await a.check(work)], [undefined, work]);
+  a.learn(dirname(inTemp));
+  a.learn(temp);
+  a.learn(dirname(doc(join(s.dir, 'more'))));
+  assert.deepEqual(Object.keys(s.saved().folders).sort(), [join(s.dir, 'more'), dirname(work)].sort());
+  // Claude can still translate a document there, and the user can still allow it.
+  a.expect(inTemp);
+  assert.equal(await a.check(inTemp), inTemp);
+  a.refuse(doc(join(temp, 'run2')));
+  assert.equal(a.approve(a.state().blocked[0].id), 'ok');
+  // Without the option: the folder of this system.
+  const real = new DocAccess(join(s.dir, 'other'), () => {}, { home: s.home, waitMs: 0 });
+  real.learn(s.dir);
+  assert.equal(await real.check(work), undefined);
+});
+
+test('access: a chat in the home folder: each call is announced, also after a restart of the core', async () => {
+  const w = await world();
+  try {
+    const file = doc(join(w.home, 'Developer', 'project'));
+    const chat = async () => {
+      await w.post('/translate', { text: 'A reply.', session: 's1', cwd: w.home });
+      await w.post('/documents/expect', { path: file });
+      return w.tool({ path: file });
+    };
+    assert.match(await chat(), /1 translated/);
+    await w.restart();
+    assert.match(await chat(), /1 kept/);
+    assert.deepEqual((await w.state()).blocked, []);
+  } finally {
+    w.core.close('test');
+  }
 });

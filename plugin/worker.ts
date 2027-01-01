@@ -236,7 +236,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const setupRelay = async () => {
     if (!RELAY_SUPPORTED) return;
     relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
-    if (relayInstall.status === 'installed') orca.log(`relay copied to ${relayInstall.path}`);
+    if (relayInstall.status === 'installed') {
+      orca.log(`relay copied to ${relayInstall.path}`);
+      if (relayInstall.replaced) {
+        // Chats that run now keep the old relay: the status bar and the panel say so.
+        try {
+          writePluginState(cfg.dataDir, { ...readPluginState(cfg.dataDir), relayUpdatedAt: Date.now() });
+        } catch (e) {
+          orca.log(`${(e as Error).message}`);
+        }
+      }
+    }
     else if (relayInstall.status !== 'current') orca.log(`relay: ${relayInstall.status}${relayInstall.detail ? `: ${relayInstall.detail}` : ''}`);
     writeRelaySettings();
     relayCopyVersion = await relayVersion(relayPath);
@@ -274,6 +284,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const s = statusOf(manager.state, t, {
       paused: readPluginState(cfg.dataDir).paused,
       relayProblem: manager.state.kind === 'ready' && Boolean(manager.state.health.relay?.problem),
+      relayUpdated: readPluginState(cfg.dataDir).relayUpdatedAt !== undefined,
     });
     try {
       await orca.host.call('statusBar.update', { id: 'status', text: s.text, icon: s.icon, tone: s.tone, tooltip: s.tooltip });
@@ -296,6 +307,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  // The answer to a refused document names the tab and the section as the user sees them. The core
+  // keeps the names; a new core and new texts get them again.
+  let labelsSent = '';
+  const sendLabels = async () => {
+    if (manager.state.kind !== 'ready') return;
+    const labels = { tab: t('tab.manage'), section: t('docs.title') };
+    const key = JSON.stringify([manager.state.health.pid, labels]);
+    if (key !== labelsSent && (await request('/documents/labels', labels)).status === 200) labelsSent = key;
+  };
+
   const check = async () => {
     void reportWorkspaces();
     const h = await health();
@@ -305,6 +326,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } else {
       await manager.ensure();
     }
+    await sendLabels();
     await show();
   };
 
@@ -399,6 +421,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         isCopy: seen?.path ? sameFile(seen.path, relayPath) : null,
         problem: seen?.problem ?? null,
       },
+      relayUpdatedAt: readPluginState(cfg.dataDir).relayUpdatedAt ?? null,
       switches: (({ paused, fold, autoDocuments }) => ({ paused, fold, autoDocuments }))(readPluginState(cfg.dataDir)),
       documents: h?.name === 'solomons-ring-core' ? documentState((await getCore('/documents', 2000)).json, cfg.port) : null,
       tokens: tokenState(h),
@@ -437,6 +460,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return { strings: now.strings, source: now.source, userFile: now.userFile, pending: stringsCache.has(locale) };
     }
     strings = l.strings;
+    await sendLabels();
     await show();
     return { strings: l.strings, source: l.source, userFile: l.userFile };
   });
@@ -553,7 +577,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     let problem: DocumentProblem | null = null;
     if (isObject(input)) {
       if (typeof input.cancel === 'string') problem = problemOf(await request('/documents/cancel', { id: input.cancel }));
-      else if (typeof input.allow === 'string') problem = problemOf(await request('/documents/allow', { id: input.allow }));
+      else if (typeof input.allow === 'string') problem = problemOf(await request('/documents/allow', { id: input.allow, ...(typeof input.folder === 'string' ? { folder: input.folder } : {}) }));
       else if (typeof input.remove === 'string') problem = problemOf(await request('/documents/remove', { path: input.remove }));
     }
     return { state: await panelState(), problem };
@@ -595,6 +619,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   orca.panels.handle('sr.clearProblem', async () => {
     await request('/relay/report', { event: 'clear' });
     await check();
+    return panelState();
+  });
+
+  // The user has read that open chats keep the old relay.
+  orca.panels.handle('sr.relayNotice', async () => {
+    const { relayUpdatedAt: _closed, ...ps } = readPluginState(cfg.dataDir);
+    writePluginState(cfg.dataDir, ps);
+    await show();
     return panelState();
   });
 

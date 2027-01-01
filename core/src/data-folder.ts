@@ -1,4 +1,4 @@
-// One core for one data folder (core 0.20.1). Two cores on different ports would write the same
+// One core for one data folder (core 0.21.0). Two cores on different ports would write the same
 // token file, and the clients of the first one would get 401. The lock is SQLite's lock on an empty
 // file: the system releases it when the process ends in any way, so it never becomes stale.
 
