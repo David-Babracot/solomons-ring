@@ -1,6 +1,22 @@
 // What the setup panel and the worker say to each other (`plugin.request` names `sr.*`). Types only:
 // the panel imports them with `import type`, so nothing of the worker runs in the panel.
 
+/** Why the relay could not be downloaded or installed; fixed codes, the panel has a text for each. */
+export type RelayProblem =
+  | 'offline' // no connection, or it broke
+  | 'timeout'
+  | 'server' // GitHub answered with an error
+  | 'wrong-file' // size, checksum or kind of the file
+  | 'blocked' // the system does not let the new program start
+  | 'in-use' // Windows does not replace a program that runs
+  | 'changed' // another program changed the file at the path meanwhile
+  | 'link' // a link lies at the path
+  | 'no-rights'
+  | 'no-hard-link'
+  | 'bad-pin' // relay/release.json cannot be used
+  | 'cancelled'
+  | 'failed';
+
 export type BackendType = 'openai-compatible' | 'llama-server';
 
 /** The settings that the panel shows (`settings-form.ts` maps them to the core's settings file). */
@@ -84,9 +100,23 @@ export interface PanelState {
   /** claude: what the relay copy would start (null: the relay could not say). */
   relay: {
     path: string;
-    install: 'installed' | 'current' | 'no-source' | 'failed' | 'unsupported';
-    detail?: string;
+    /**
+     * What lies at the path (plugin 0.10.0): `current`: the relay of this plugin version; `older`:
+     * another published one, which still works; `unknown`: a file that this repository did not
+     * publish, or a damaged one; `blocked`: a published one that the system does not let start;
+     * `link`: no plain file, or one that is too large; `unsupported`: no relay for this system.
+     */
+    install: 'current' | 'older' | 'missing' | 'unknown' | 'blocked' | 'link' | 'unsupported';
     version: string | null;
+    /** The relay that the button installs, and its size in bytes. */
+    offered: string | null;
+    size: number | null;
+    /** The checksum of an unknown file: the button replaces only the file that the user saw. */
+    file: string | null;
+    /** A download or an installation runs: its bytes. */
+    working: { done: number; total: number } | null;
+    /** Why the last attempt failed (the codes above). */
+    problem: RelayProblem | null;
     claude: { found: boolean; kind?: string; program?: string } | null;
   };
   /** What the relay reported (core 0.11.1); isCopy: the last chat used the plugin's copy. */

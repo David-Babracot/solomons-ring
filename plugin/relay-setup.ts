@@ -1,33 +1,35 @@
 // The relay at a stable path (PLAN-plugin.md step 4). Orca's Claude Command setting names one
-// program for good, so the worker copies the relay that this plugin version carries to
-// `%LOCALAPPDATA%\solomons-ring\bin\` and writes its settings file there. A plugin update then
-// never breaks the Command setting, and the relay stays (and runs `claude` unchanged) after the
-// plugin is removed.
+// program for good: `%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`, on macOS
+// `~/.local/share/solomons-ring/bin/solomons-ring-relay`. A plugin update then never breaks the
+// Command setting, and the relay stays (and runs `claude` unchanged) after the plugin is removed.
 //
-// On macOS the folder is `~/.local/share/solomons-ring/bin/`, and the program has no `.exe`.
+// Orca starts every Claude chat through this path, so it must never become empty (plugin 0.10.0,
+// PLAN-relay-download.md). A new relay is written into a private folder beside it, checked and
+// started there once, and only then put in place in one step: a hard link when the path is empty
+// (it fails when another worker was faster), else one rename over the old file. Windows refuses that
+// rename while a chat runs the old file; then the old file stays. Until plugin 0.9.0 the old file
+// was first renamed to `solomons-ring-relay.<n>.old`; such files are left alone, because one of them
+// can be the last good copy.
 //
-// Windows locks the file of a running program against writing and deleting, but allows a rename.
-// When chats run through the old relay, its file is renamed to `solomons-ring-relay.<n>.old` and
-// the new file takes the name; old files that are no longer in use are deleted (the logic of
-// `relay/deploy.py`). The new file is first copied beside the target and then renamed into place,
-// so a chat that starts during the copy never runs half a file.
+// The worker starts the file at the path only when its checksum is the one of a published relay, or
+// of the relay that was built on this PC.
 
-import { createHash } from 'node:crypto';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { chmodSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join, posix, win32 } from 'node:path';
 import { LOCALE_TAG } from './i18n.ts';
+import { MAX_RELAY_BYTES, RelayError, sha256Of } from './relay-download.ts';
+import { relayVersion } from './support.ts';
 
 export const RELAY_EXE = process.platform === 'win32' ? 'solomons-ring-relay.exe' : 'solomons-ring-relay';
-/** The systems that a relay exists for; `relay/dist/<platform>-<arch>/` holds its program. */
+/** The systems that the relay can run on; `relay/release.json` names those that have a published one. */
 export const RELAY_SUPPORTED = process.platform === 'win32' || process.platform === 'darwin';
 export const RELAY_PLATFORM = `${process.platform}-${process.arch}`;
 export const RELAY_CFG = 'solomons-ring-relay.cfg';
 export const RELAY_USER_CFG = 'solomons-ring-relay.user.cfg';
 export const INSTRUCTION = 'instruction.md';
 
-export interface RelayFiles {
-  /** The relay that this plugin version carries. */
-  sourceExe: string;
+export interface InstructionFiles {
   /** False: Claude calls the document tool only when the user asks (the switch in the panel). */
   autoDocuments?: boolean;
   /** The target language: the Japanese examples of the instruction are for Japanese only. */
@@ -37,26 +39,6 @@ export interface RelayFiles {
   /** The stable folder, for example `%LOCALAPPDATA%\solomons-ring\bin`. */
   binDir: string;
 }
-
-export interface RelayInstall {
-  /** `installed`: copied now; `current`: the stable copy was already this version. */
-  status: 'installed' | 'current' | 'no-source' | 'failed';
-  /** The path for Orca's Command setting. */
-  path: string;
-  detail?: string;
-  /** An older relay was there: chats that run now keep it until they end. */
-  replaced?: boolean;
-}
-
-/** File operations that a test can replace (a locked file cannot be made on purpose). */
-export interface Fs {
-  unlink(path: string): void;
-  rename(from: string, to: string): void;
-}
-
-const realFs: Fs = { unlink: unlinkSync, rename: renameSync };
-
-const sha256 = (path: string): string => createHash('sha256').update(readFileSync(path)).digest('hex');
 
 const DOCUMENTS_HEADING = '# Markdown documents for the user';
 
@@ -79,73 +61,228 @@ export function withoutJapaneseExamples(text: string): string {
 }
 
 /** Writes the instruction for Claude; new chats read it at their start. Throws when it cannot. */
-export function writeInstruction(files: Pick<RelayFiles, 'sourceInstruction' | 'binDir' | 'autoDocuments' | 'language'>): void {
+export function writeInstruction(files: InstructionFiles): void {
+  mkdirSync(files.binDir, { recursive: true });
   let text = readFileSync(files.sourceInstruction, 'utf8');
   if ((files.language ?? 'ja') !== 'ja') text = withoutJapaneseExamples(text);
   writeIfChanged(join(files.binDir, INSTRUCTION), files.autoDocuments === false ? withoutAutoDocuments(text) : text);
 }
 
-/** Copies the relay and the instruction when they differ from the stable copy. */
-export function installRelay(files: RelayFiles, fs: Fs = realFs): RelayInstall {
-  const target = join(files.binDir, RELAY_EXE);
+/** What lies at the path of the relay. */
+export type RelayAtPath =
+  | { kind: 'missing' }
+  /** A link, a folder, or a file that is much too large for a relay: never read, never changed. */
+  | { kind: 'foreign' }
+  /** `state`: changes when the file, its content or its rights change. */
+  | { kind: 'file'; sha256: string; state: string }
+  | { kind: 'unreadable'; detail: string };
+
+/** The last checksum of each path: the panel asks every 5 s. */
+const hashed = new Map<string, { state: string; sha256: string }>();
+
+/** Looks at the path without following a link and without starting anything. `fresh`: reads it in any case. */
+export function relayAt(path: string, fresh = false): RelayAtPath {
   try {
-    // Also without a relay to copy: the settings file goes into this folder.
-    mkdirSync(files.binDir, { recursive: true });
-    if (!existsSync(files.sourceExe)) return { status: 'no-source', path: target, detail: `the plugin has no relay at ${files.sourceExe}` };
-    // Old copies that no running chat uses any more.
-    for (const name of readdirSync(files.binDir)) {
-      if (/^solomons-ring-relay\.\d+\.old$/.test(name)) {
-        try {
-          fs.unlink(join(files.binDir, name));
-        } catch {
-          // Still in use by a running chat.
-        }
-      }
-    }
-    if (existsSync(files.sourceInstruction)) writeInstruction(files);
-    if (existsSync(target) && sha256(target) === sha256(files.sourceExe)) return { status: 'current', path: target };
-    const replaced = existsSync(target);
-    // A name of this worker run: two workers never share the staging file.
-    const fresh = `${target}.${process.pid}.new`;
-    copyFileSync(files.sourceExe, fresh);
-    // A download or an archive may have lost the right to run (no effect on Windows).
-    chmodSync(fresh, 0o755);
-    try {
-      replaceTarget(fresh, target, files.binDir, fs);
-    } finally {
-      try {
-        fs.unlink(fresh);
-      } catch {
-        // Already renamed into place.
-      }
-    }
-    return { status: 'installed', path: target, ...(replaced ? { replaced } : {}) };
+    const s = lstatSync(path);
+    if (!s.isFile() || s.size > MAX_RELAY_BYTES) return { kind: 'foreign' };
+    const state = [s.ino, s.size, s.mtimeMs, s.ctimeMs, s.mode].join(':');
+    const last = hashed.get(path);
+    if (!fresh && last?.state === state) return { kind: 'file', sha256: last.sha256, state };
+    const sha256 = sha256Of(readFileSync(path));
+    hashed.set(path, { state, sha256 });
+    return { kind: 'file', sha256, state };
   } catch (e) {
-    return { status: 'failed', path: target, detail: (e as Error).message };
+    return (e as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'missing' } : { kind: 'unreadable', detail: (e as Error).message };
   }
 }
 
-/**
- * Puts `fresh` in place of `target` so that the target path never stays missing (review after
- * step 4): first a direct replace (one step; Windows refuses it while a chat runs the old file),
- * else the old file moves aside to `.<n>.old` and comes back when the new one cannot take its
- * place.
- */
-function replaceTarget(fresh: string, target: string, binDir: string, fs: Fs): void {
-  if (!existsSync(target)) return fs.rename(fresh, target);
+/** macOS: a relay with the right checksum that lost its right to run gets it back. */
+export function restoreRightToRun(path: string): void {
+  if (process.platform === 'win32') return;
   try {
-    return fs.rename(fresh, target);
+    const { mode } = statSync(path);
+    if (!(mode & 0o100)) chmodSync(path, 0o755);
   } catch {
-    // The old file is in use by a running chat.
+    // The next start of the relay shows it.
   }
-  let n = 1;
-  while (existsSync(join(binDir, `solomons-ring-relay.${n}.old`))) n++;
-  const aside = join(binDir, `solomons-ring-relay.${n}.old`);
-  fs.rename(target, aside);
+}
+
+const STAGE = /^\.install-(\d+)-/;
+
+/** Deletes private folders of installations whose worker no longer runs. */
+export function cleanStages(binDir: string): void {
+  let names: string[] = [];
   try {
-    fs.rename(fresh, target);
+    names = readdirSync(binDir);
+  } catch {
+    return;
+  }
+  for (const name of names) {
+    const pid = Number(STAGE.exec(name)?.[1]);
+    if (!pid) continue;
+    const path = join(binDir, name);
+    try {
+      // The number can belong to another program by now; then a later start deletes the folder.
+      if (pid === process.pid || runs(pid)) continue;
+      rmSync(path, { recursive: true, force: true });
+    } catch {
+      // Tried again at the next start.
+    }
+  }
+}
+
+function runs(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
   } catch (e) {
-    fs.rename(aside, target);
+    return (e as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+export interface PlaceOptions {
+  binDir: string;
+  /** The program, with its checksum already compared. */
+  data: Buffer;
+  /** The version that it must answer with; null: any (a relay built on this PC). */
+  version: string | null;
+  /** What lay at the path when the user pressed the button. */
+  before: RelayAtPath;
+  /** Keeps a copy of the file that is replaced in `bin/saved/` (an unknown relay). */
+  save?: boolean;
+  signal?: AbortSignal;
+  /** File operations and the first start, for tests. */
+  io?: Partial<PlaceIo>;
+}
+
+export interface PlaceIo {
+  link(from: string, to: string): void;
+  rename(from: string, to: string): void;
+  /** Starts the new program in its private folder; the version that it names, or null. */
+  version(exe: string): Promise<string | null>;
+  /** Asks the system about the new file before its first start; throws `blocked`. */
+  accept(exe: string): Promise<void>;
+}
+
+const realIo: PlaceIo = {
+  link: linkSync,
+  rename: renameSync,
+  version: (exe) => relayVersion(exe, 10_000),
+  accept: process.platform === 'darwin' ? acceptedByMac : async () => {},
+};
+
+/** The signature fits the file, and the system did not mark it as a download from the internet. */
+async function acceptedByMac(exe: string): Promise<void> {
+  const ask = (program: string, args: string[]) => new Promise<boolean>((done) => execFile(program, args, { timeout: 10_000 }, (e) => done(!e)));
+  if (!(await ask('/usr/bin/codesign', ['--verify', '--strict', exe]))) throw new RelayError('blocked', 'the signature does not fit');
+  if (await ask('/usr/bin/xattr', ['-p', 'com.apple.quarantine', exe])) throw new RelayError('blocked', 'macOS marked the file as a download');
+}
+
+const code = (e: unknown) => (e as NodeJS.ErrnoException).code ?? '';
+
+/**
+ * Installs a relay and returns the version that it named. It throws a `RelayError`, and then the path holds what it held before. When the
+ * worker ends at any moment, the path holds the old file or the complete new one; a path that was
+ * empty can stay empty.
+ */
+export async function placeRelay(o: PlaceOptions): Promise<string> {
+  const io = { ...realIo, ...o.io };
+  const target = join(o.binDir, RELAY_EXE);
+  const wanted = sha256Of(o.data);
+  if (o.before.kind === 'foreign') throw new RelayError('link');
+  if (o.before.kind === 'unreadable') throw new RelayError('no-rights', o.before.detail);
+  let stage: string | undefined;
+  try {
+    mkdirSync(o.binDir, { recursive: true });
+    // Only this user can enter it (mode 700).
+    stage = mkdtempSync(join(o.binDir, `.install-${process.pid}-`));
+    const fresh = join(stage, RELAY_EXE);
+    writeFileSync(fresh, o.data, { mode: 0o755, flag: 'wx' });
+    // The user's umask may have taken the right to run.
+    chmodSync(fresh, 0o755);
+    const intact = () => {
+      const at = relayAt(fresh, true);
+      return at.kind === 'file' && at.sha256 === wanted;
+    };
+    if (!intact()) throw new RelayError('wrong-file', 'changed on the disk');
+    o.signal?.throwIfAborted();
+    await io.accept(fresh);
+    o.signal?.throwIfAborted();
+    const version = await io.version(fresh);
+    if (version === null || (o.version !== null && version !== o.version)) throw new RelayError('blocked', version === null ? 'the new program does not start' : `it names itself ${version}`);
+    o.signal?.throwIfAborted();
+    // A virus scanner may have taken the file away after its start.
+    if (!intact()) throw new RelayError('blocked', 'the file changed after its first start');
+    promote(fresh, target, stage, o, io);
+    const now = relayAt(target, true);
+    if (now.kind !== 'file' || now.sha256 !== wanted) throw new RelayError('changed');
+    return version;
+  } catch (e) {
+    if (e instanceof RelayError) throw e;
+    if (o.signal?.aborted) throw new RelayError('cancelled');
+    throw new RelayError(['EACCES', 'EPERM', 'EROFS'].includes(code(e)) ? 'no-rights' : 'failed', (e as Error).message);
+  } finally {
+    if (stage) {
+      try {
+        rmSync(stage, { recursive: true, force: true });
+      } catch {
+        // Windows may still hold the file; the next start deletes the folder.
+      }
+    }
+  }
+}
+
+/** A complete copy of the file in `bin/saved/`, or an error: a copy of an earlier attempt may be broken. */
+function keepCopy(target: string, sha256: string, stage: string, binDir: string): void {
+  const saved = join(binDir, 'saved');
+  mkdirSync(saved, { recursive: true });
+  const copy = join(stage, 'copy');
+  writeFileSync(copy, readFileSync(target), { flag: 'wx', mode: 0o600 });
+  const complete = (path: string) => {
+    const at = relayAt(path, true);
+    return at.kind === 'file' && at.sha256 === sha256;
+  };
+  if (!complete(copy)) throw new RelayError('changed');
+  for (let n = 1; n < 100; n++) {
+    const path = join(saved, `${sha256.slice(0, 16)}${n === 1 ? '' : `-${n}`}-${RELAY_EXE}`);
+    if (complete(path)) return;
+    try {
+      linkSync(copy, path);
+      return;
+    } catch (e) {
+      if (code(e) !== 'EEXIST') throw e;
+    }
+  }
+  throw new RelayError('failed', 'no name for the copy of the old file');
+}
+
+/** The one step that changes the path. Nothing is awaited here. */
+function promote(fresh: string, target: string, stage: string, o: PlaceOptions, io: PlaceIo): void {
+  const now = relayAt(target, true);
+  if (now.kind === 'missing') {
+    // Also when a file was there before and is gone now: nothing can be lost.
+    try {
+      return io.link(fresh, target);
+    } catch (e) {
+      // Another worker was faster; the check after this step looks at its file.
+      if (code(e) === 'EEXIST') return;
+      if (['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV', 'EMLINK', 'EISDIR', 'UNKNOWN'].includes(code(e))) throw new RelayError('no-hard-link', (e as Error).message);
+      throw e;
+    }
+  }
+  // Another worker installed the same file, or something else than before lies there.
+  if (now.kind === 'file' && now.sha256 === sha256Of(o.data)) return;
+  if (now.kind !== 'file' || o.before.kind !== 'file' || now.sha256 !== o.before.sha256) throw new RelayError('changed');
+  if (o.save) {
+    keepCopy(target, now.sha256, stage, o.binDir);
+    // Still the file that was saved and that the user agreed to replace.
+    const again = relayAt(target, true);
+    if (again.kind !== 'file' || again.sha256 !== now.sha256) throw new RelayError('changed');
+  }
+  try {
+    io.rename(fresh, target);
+  } catch (e) {
+    if (process.platform === 'win32' ? ['EPERM', 'EACCES', 'EBUSY'].includes(code(e)) : code(e) === 'EBUSY') throw new RelayError('in-use', (e as Error).message);
     throw e;
   }
 }
@@ -195,7 +332,8 @@ export function writeIfChanged(path: string, text: string): boolean {
   } catch {
     // No file yet.
   }
-  const tmp = `${path}.tmp`;
+  // A name of its own: two workers never share it.
+  const tmp = `${path}.${process.pid}.tmp`;
   writeFileSync(tmp, text, 'utf8');
   renameSync(tmp, path);
   return true;

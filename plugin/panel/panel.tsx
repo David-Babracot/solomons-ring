@@ -216,17 +216,20 @@ interface Facts {
   seenOk: boolean | null;
 }
 
+/** A relay that can start chats lies at the path: the one of this version, or an older one. */
+const relayReady = (s: PanelState) => s.relay.install === 'current' || s.relay.install === 'older';
+
 function factsOf(s: PanelState): Facts {
   const b = s.backend;
-  // The copy counts only when it also answered with its version (review after step 4).
-  const relayOk = (s.relay.install === 'installed' || s.relay.install === 'current') && s.relay.version !== null;
+  // Only a relay that this repository published (or this PC built) counts.
+  const relayOk = relayReady(s);
   // Green only when the last chat surely used this copy; unknown (an older relay) is neutral.
   const seenOk = s.seen.lastChatAt === null ? null : s.seen.isCopy === null ? null : s.seen.isCopy;
   return {
     core: s.core.kind === 'ready' ? 'success' : s.core.kind === 'failed' ? 'danger' : 'neutral',
     // Not set up yet: yellow (a task), not red (an error).
     translator: !b ? 'neutral' : b.notReady === 'unconfigured' ? 'warning' : b.notReady ? 'danger' : b.lastError ? 'danger' : 'success',
-    relay: s.relay.install === 'unsupported' ? 'neutral' : relayOk && s.relay.claude?.found !== false ? 'success' : 'danger',
+    relay: s.relay.install === 'unsupported' ? 'neutral' : relayOk ? (s.relay.claude?.found !== false ? 'success' : 'danger') : s.relay.install === 'link' || s.relay.install === 'blocked' || s.relay.problem ? 'danger' : 'warning',
     seen: seenOk === null ? (s.seen.lastChatAt === null ? 'warning' : 'neutral') : seenOk ? 'success' : 'warning',
     relayOk,
     seenOk,
@@ -239,7 +242,7 @@ function headline(s: PanelState): { tone: Tone; key: string } {
   if (s.core.kind === 'failed') return { tone: 'danger', key: 'head.stopped' };
   if (s.core.kind === 'starting') return { tone: 'neutral', key: 'head.starting' };
   if (s.switches.paused) return { tone: 'neutral', key: 'head.paused' };
-  if (s.fresh || s.backend?.notReady) return { tone: 'warning', key: 'head.setup' };
+  if (s.fresh || s.backend?.notReady || s.relay.install === 'missing') return { tone: 'warning', key: 'head.setup' };
   if (f.translator !== 'success' || f.relay !== 'success' || s.seen.problem || s.relayUpdatedAt || s.settingsProblems.length > 0) return { tone: 'warning', key: 'head.check' };
   return { tone: 'success', key: 'head.ok' };
 }
@@ -283,8 +286,63 @@ function CheckLine({ tone, name, value }: { tone: Tone; name: string; value: unk
   );
 }
 
-/** The relay's path with a copy button (for Orca's Command setting). */
+/** Asks for the relay and follows the download each second, until it ends. */
+const installRelay = (replace: string | null) =>
+  act('relay', async () => {
+    let next = await ask<PanelState>('sr.relayInstall', { replace });
+    showState(next);
+    while (next.relay.working) {
+      await new Promise((r) => setTimeout(r, 1000));
+      next = await ask<PanelState>('sr.state');
+      showState(next);
+    }
+    if (!next.relay.problem && relayReady(next)) flash('relay', t('relay.done', { version: next.relay.version ?? '?' }));
+  });
+
+/**
+ * The relay when it needs something from the user (plugin 0.10.0): the download, an update, or the
+ * replacement of a file that this plugin does not know. Nothing is downloaded without the button.
+ */
+function RelayCard({ s }: { s: PanelState }) {
+  const r = s.relay;
+  const labels = orcaLabels(env.locale);
+  if (r.install === 'unsupported' && !r.problem) return <Text size="sm" muted>{t('check.relay.unsupported')}</Text>;
+  const vars = { version: r.offered ?? '?', installed: r.version ?? '?', size: ((r.size ?? 0) / 1_000_000).toLocaleString(env.locale, { maximumFractionDigits: 1 }), path: r.path };
+  const needed = r.install !== 'current' && r.offered !== null && r.install !== 'link';
+  if (r.install === 'current' && !r.problem && !r.working) return null;
+  const bad = r.problem !== null || r.install === 'link' || r.install === 'blocked';
+  const percent = r.working && r.working.total > 0 ? Math.floor((100 * r.working.done) / r.working.total) : 0;
+  return (
+    <Callout tone={bad ? 'danger' : r.install === 'older' ? 'neutral' : 'warning'} icon={bad ? 'error' : 'info'} title={t('check.relay')}>
+      <Stack gap="sm">
+        {r.install !== 'current' && r.install !== 'unsupported' ? <Text size="sm">{t(`relay.${r.install}`, vars)}</Text> : null}
+        {r.working ? (
+          <Spinner label={percent < 100 ? t('relay.downloading', { percent }) : t('relay.installing')} />
+        ) : (
+          <Stack gap="sm">
+            {r.problem ? <Text size="sm" tone="danger">{t(`relay.problem.${r.problem}`)}</Text> : null}
+            {needed && !(r.install === 'blocked' && r.version === r.offered) ? <Text size="xs" muted>{t('relay.source', vars)}</Text> : null}
+            {needed ? (
+              <Row>
+                <Button size="sm" variant={r.install === 'missing' ? 'solid' : 'outline'} disabled={read(busy) !== null} onPress={() => void installRelay(r.install === 'unknown' ? r.file : null)}>
+                  {t(r.problem || r.install === 'blocked' ? 'relay.retry' : r.install === 'missing' ? 'relay.download' : r.install === 'older' ? 'relay.update' : 'relay.replace')}
+                </Button>
+              </Row>
+            ) : null}
+            {/* Also without a known chat: Orca may still name the path after the data folder was deleted. */}
+            {!relayReady(s) ? (
+              <Text size={r.install === 'missing' && s.seen.lastChatAt === null ? 'xs' : 'sm'} muted={r.install === 'missing' && s.seen.lastChatAt === null}>{t('relay.reset', { settings: labels.settings, agents: labels.agents, claude: labels.claude, command: labels.command, reset: labels.reset })}</Text>
+            ) : null}
+          </Stack>
+        )}
+      </Stack>
+    </Callout>
+  );
+}
+
+/** The relay's path with a copy button (for Orca's Command setting); only while a relay lies there. */
 function RelayPath({ s }: { s: PanelState }) {
+  if (!relayReady(s)) return <Text size="sm" muted>{t('relay.missing.short')}</Text>;
   return (
     <Stack gap="xs">
       <Row gap="xs">
@@ -400,7 +458,7 @@ function StatusTab({ s }: { s: PanelState }) {
               s.relay.install === 'unsupported'
                 ? t('value.unsupported')
                 : !f.relayOk
-                  ? t('value.error')
+                  ? t(s.relay.install === 'missing' ? 'value.relayMissing' : 'value.error')
                   : claude && !claude.found
                     ? t('value.noClaude')
                     : t('value.relayOk', { version: s.relay.version ?? '?', program: claude?.program ? fileName(claude.program) : 'claude' })
@@ -449,13 +507,9 @@ function StatusTab({ s }: { s: PanelState }) {
         </Callout>
       ) : null}
 
-      {s.relay.install !== 'unsupported' && !f.relayOk ? (
-        <Callout tone="danger" icon="error" title={t('check.relay')}>
-          <Text size="sm">
-            {s.relay.install === 'no-source' ? t('check.relay.missing', { detail: s.relay.detail ?? '' }) : t('check.relay.failed', { detail: s.relay.detail ?? '' })}
-          </Text>
-        </Callout>
-      ) : f.relayOk && claude && !claude.found ? (
+      <RelayCard s={s} />
+      <Notice at="relay" />
+      {f.relayOk && claude && !claude.found ? (
         <Callout tone="danger" icon="error" title={t('check.relay')}>
           <Text size="sm">{t('check.relay.noClaude')}</Text>
         </Callout>

@@ -48,8 +48,9 @@ orca plugin install David-Babracot/solomons-ring
 
 1. **翻訳エンジンの設定**（「翻訳エンジン」タブ）：翻訳先の言語と翻訳エンジンを選びます。**このPCのサーバーを探す** を押すと、Ollama・LM Studio・llama.cpp・vLLM を一般的なポートから自動検索します。クラウドサービスを使う場合は OpenAI 互換 API のアドレス（末尾 `/v1`）とモデル名を入力し、API キーを保存します。**PLaMo API を使う** を押すと、Preferred Networks のアドレスと翻訳モデルが自動入力されます（プランごとの扱いは「プライバシー」を参照してください）。設定できたら **保存して適用** を押します。
 2. **翻訳のテスト**：**翻訳を試す** を押して、翻訳が正しく返ることを確認します。
-3. **Orca のコマンド設定**：パネルに表示される中継プログラムのパス（Windows: `%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`、macOS: `~/.local/share/solomons-ring/bin/solomons-ring-relay`）をコピーし、パネルの案内に従って Orca の **設定 › Agent › Claude › コマンド** に貼り付けます。
-4. **動作確認**：新しいチャットを開始します。「状態」タブの「動作の確認」にある **最後のチャット** に記録が表示されれば、中継プログラム経由で動作しています。
+3. **中継プログラムのダウンロード**（「状態」タブ）：**中継プログラムをダウンロード** を押します。中継プログラムは、Orca が Claude Code の代わりに起動する小さなプログラム（約 1 MB）です。ボタンを押したときだけ、このリポジトリの GitHub Releases からダウンロードし、チェックサムがプラグインに記録された値と一致した場合だけインストールします。すでにインストールされている中継プログラムは、そのまま使えます。
+4. **Orca のコマンド設定**：パネルに表示される中継プログラムのパス（Windows: `%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`、macOS: `~/.local/share/solomons-ring/bin/solomons-ring-relay`）をコピーし、パネルの案内に従って Orca の **設定 › Agent › Claude › コマンド** に貼り付けます。
+5. **動作確認**：新しいチャットを開始します。「状態」タブの「動作の確認」にある **最後のチャット** に記録が表示されれば、中継プログラム経由で動作しています。
 
 ## 使い方
 
@@ -72,6 +73,7 @@ macOS では、以下の `%LOCALAPPDATA%\solomons-ring` は `~/.local/share/solo
 - **翻訳エンジンに送信されるデータ**：Claude の返答テキストと、`translate_document` で翻訳する文書のテキスト（明示的な依頼なしに Claude が自動で呼び出した場合も含む）が送信されます。PC 外のサーバーは、パネルで同意した場合にのみ使用されます。翻訳サービスはサーバーアドレスごとに同意を厳密に確認し、リダイレクトには一切従わず、API キーは HTTPS 通信で、なおかつ登録先のサーバーのみに送信します。
 - **PLaMo API について**（2026 年 12 月 30 日に公式ページで確認）：`plamo-3.0-translate-trial` モデルは 2027 年 1 月 31 日まで無料で、Free プランでも入力データは学習に使用されません。一方、`plamo-3.0-translate` モデルはプランに応じた料金が発生し、Free プランでは入力データが保存され学習に使用されます。
 - **API キー**：Orca の暗号化されたシークレット領域に保存され、平文ファイルとして保存されることはありません。
+- **GitHub**：中継プログラムをダウンロードまたは更新するボタンを押すと、GitHub に接続します。このとき、PC の IP アドレスが GitHub に伝わります。アカウント情報などのデータは送信しません。
 - **プロジェクト用語集**（プロジェクト内の `.solomons-ring/glossary.txt`）：内容が翻訳エンジンのプロンプトに組み込まれるため、設定の `trustedProjects` に登録されたフォルダでのみ使用されます。
 - **個人用用語集**（`%LOCALAPPDATA%\solomons-ring\glossary.<言語>.txt`、例：`glossary.ja.txt`）：すべてのチャットで使用されます。自作ツールやプロジェクト名などを 1 行につき 1 件記述できます（`MyTool = MyTool` と書くと翻訳せずそのまま残します）。この内容も翻訳エンジンのプロンプトに含まれます。
 - **診断情報**（不具合報告用：**管理 › うまく動かないとき › GitHub で問題を報告する**）：バージョン情報、シークレットを含まない設定内容、直近のイベントが含まれます。会話テキストは一切含まれず、ユーザーフォルダは `%USERPROFILE%` に置き換えられます。
@@ -90,7 +92,7 @@ macOS では、以下の `%LOCALAPPDATA%\solomons-ring` は `~/.local/share/solo
 
 ## 中継プログラムの検証
 
-中継プログラム（Windows: `relay/dist/win32-x64/solomons-ring-relay.exe`、macOS: `relay/dist/darwin-arm64/solomons-ring-relay`）は、このリポジトリの GitHub Actions ワークフロー `relay-build` によってのみビルドされており、個人の PC でビルドされることはありません。GitHub CLI を使って、ファイルがそのワークフローから生成されたものであることを確認できます。
+中継プログラムは、このリポジトリの GitHub Actions ワークフロー `relay-build` によってのみビルドされ、[GitHub Releases](https://github.com/David-Babracot/solomons-ring/releases) で公開されています。個人の PC でビルドされることはありません。ファイルのサイズと SHA-256 は `relay/release.json` に記載しています。GitHub CLI を使って、インストール済みのファイル（またはダウンロードしたファイル）がそのワークフローから生成されたものであることを確認できます。
 
 ```sh
 gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-ring
@@ -98,6 +100,6 @@ gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-rin
 
 ## ライセンス
 
-MIT（[LICENSE](LICENSE)）。本プラグインに翻訳モデル自体は含まれていません。各モデルには独自のライセンスが適用されます（たとえば PLaMo 3 Translate では PLaMo コミュニティライセンスが採用されており、一定の収益を超える商用利用に制限があります）。
+MIT（[LICENSE](LICENSE)）。中継プログラムに組み込まれているライブラリのライセンスは [relay/THIRD-PARTY.txt](relay/THIRD-PARTY.txt) に記載しています。本プラグインに翻訳モデル自体は含まれていません。各モデルには独自のライセンスが適用されます（たとえば PLaMo 3 Translate では PLaMo コミュニティライセンスが採用されており、一定の収益を超える商用利用に制限があります）。
 
 開発者向けドキュメント：[docs/DEVELOPMENT.md](docs/DEVELOPMENT.md)

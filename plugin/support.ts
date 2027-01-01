@@ -82,10 +82,10 @@ export async function scanServers(fetchFn: typeof fetch = fetch, known = KNOWN_S
 }
 
 /** The version that a relay program prints, or null. */
-export function relayVersion(exe: string): Promise<string | null> {
+export function relayVersion(exe: string, timeout = 3000): Promise<string | null> {
   return new Promise((resolve) => {
     if (!existsSync(exe)) return resolve(null);
-    execFile(exe, ['--solomons-ring-relay-version'], { timeout: 3000, windowsHide: true }, (err, stdout) => {
+    execFile(exe, ['--solomons-ring-relay-version'], { timeout, windowsHide: true }, (err, stdout) => {
       const v = String(stdout ?? '').trim();
       resolve(err || !/^\d+\.\d+\.\d+/.test(v) ? null : v);
     });

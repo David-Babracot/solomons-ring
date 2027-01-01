@@ -1,9 +1,9 @@
-# Builds the relays that releases carry (relay/dist/win32-x64/solomons-ring-relay.exe and
-# relay/dist/darwin-arm64/solomons-ring-relay), started by hand. A program built on a PC keeps paths of that PC, so the published relay is always built
-# here. The build is attested (GitHub's build provenance), so anyone can check that a file came
-# from this workflow and this commit:
-#   gh attestation verify relay/dist/win32-x64/solomons-ring-relay.exe --repo <owner>/<repo>
-# The maintainer downloads the artifact, checks it, and commits it (docs/DEVELOPMENT.md).
+# Builds the relays of a release, started by hand. A program built on a PC keeps paths of that PC, so
+# the published relay is always built here. The build is attested (GitHub's build provenance), so
+# anyone can check that a file came from this workflow and this commit:
+#   gh attestation verify solomons-ring-relay-win32-x64.exe --repo <owner>/<repo>
+# The maintainer checks the artifacts and publishes them as the GitHub release `relay-v<version>`
+# (docs/DEVELOPMENT.md, Releases). No program enters the repository.
 name: relay-build
 
 on:
@@ -19,8 +19,8 @@ jobs:
     strategy:
       matrix:
         include:
-          - { os: windows-latest, platform: win32-x64, file: solomons-ring-relay.exe }
-          - { os: macos-latest, platform: darwin-arm64, file: solomons-ring-relay }
+          - { os: windows-latest, platform: win32-x64, file: solomons-ring-relay.exe, asset: solomons-ring-relay-win32-x64.exe }
+          - { os: macos-latest, platform: darwin-arm64, file: solomons-ring-relay, asset: solomons-ring-relay-darwin-arm64 }
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,24 +39,24 @@ jobs:
       - name: Tests of the relay
         run: python -X utf8 relay/tests/test_relay.py
 
-      - name: Stage the program and its SHA-256
+      - name: Stage the program under its name in the release
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force out/${{ matrix.platform }} | Out-Null
-          Copy-Item relay/target/release/${{ matrix.file }} out/${{ matrix.platform }}/
-          $hash = (Get-FileHash out/${{ matrix.platform }}/${{ matrix.file }} -Algorithm SHA256).Hash.ToLower()
-          "$hash  ${{ matrix.file }}" | Set-Content -Encoding ascii out/${{ matrix.platform }}/${{ matrix.file }}.sha256
-          "SHA-256 of the relay: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item relay/target/release/${{ matrix.file }} out/${{ matrix.asset }}
+          $hash = (Get-FileHash out/${{ matrix.asset }} -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item out/${{ matrix.asset }}).Length
+          "For relay/release.json, ${{ matrix.platform }}: size ``$size``, SHA-256 ``$hash``" >> $env:GITHUB_STEP_SUMMARY
 
       - name: Privacy check of the program
-        run: python -X utf8 tools/privacy_check.py --files out/${{ matrix.platform }}/${{ matrix.file }}
+        run: python -X utf8 tools/privacy_check.py --files out/${{ matrix.asset }}
 
       - name: Attest the build
         # Attestations need a public repository on GitHub's free plan.
         if: ${{ !github.event.repository.private }}
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: out/${{ matrix.platform }}/${{ matrix.file }}
+          subject-path: out/${{ matrix.asset }}
 
       - uses: actions/upload-artifact@v4
         with:

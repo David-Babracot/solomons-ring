@@ -1,5 +1,6 @@
-# Every push and pull request: the privacy check, all tests, and (once the repository is public)
-# the proof that the committed relays were built by the relay-build workflow of this repository.
+# Every push and pull request: the privacy check, all tests, no file that Orca's plugin directory
+# refuses, and the proof that the published relays (`relay/release.json`) can be downloaded without an
+# account and were built by the relay-build workflow of this repository.
 name: ci
 
 on:
@@ -35,6 +36,12 @@ jobs:
       - name: Tests of the privacy check
         run: python -X utf8 tools/test_privacy_check.py
 
+      - name: No executable and no other file that Orca's plugin directory refuses
+        run: python -X utf8 tools/check_relay_release.py --tree
+
+      - name: Tests of the relay release check
+        run: python -X utf8 tools/test_check_relay_release.py
+
       - name: Tests of the export of translation pairs
         run: python -X utf8 tools/test_export_pairs.py
 
@@ -42,11 +49,14 @@ jobs:
         with:
           node-version: '24'
 
-      - name: Tests of the core and the plugin
-        run: node --disable-warning=ExperimentalWarning --test "core/test/*.test.ts" "plugin/test/*.test.ts"
-
       - name: Build the relay
         run: cargo build --release --locked --manifest-path relay/Cargo.toml
+
+      - name: Tests of the core and the plugin
+        env:
+          # The installation tests use the real relay: no silent skip here.
+          RELAY_MUST_BE_BUILT: '1'
+        run: node --disable-warning=ExperimentalWarning --test "core/test/*.test.ts" "plugin/test/*.test.ts"
 
       - name: Tests of the relay
         run: python -X utf8 relay/tests/test_relay.py
@@ -54,11 +64,7 @@ jobs:
       - name: Unit tests of the relay
         run: cargo test --release --locked --manifest-path relay/Cargo.toml
 
-      - name: The committed relays come from this repository's relay-build workflow
-        if: ${{ !github.event.repository.private }}
-        shell: bash
+      - name: The published relays fit relay/release.json and come from the relay-build workflow
         env:
           GH_TOKEN: ${{ github.token }}
-        run: |
-          gh attestation verify relay/dist/win32-x64/solomons-ring-relay.exe --repo ${{ github.repository }}
-          gh attestation verify relay/dist/darwin-arm64/solomons-ring-relay --repo ${{ github.repository }}
+        run: python -X utf8 tools/check_relay_release.py --published --attest

@@ -11,7 +11,7 @@
 // name that server.
 
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { OrcaWorkerApi } from 'orca/worker';
@@ -23,10 +23,11 @@ import { CoreManager, statusOf, type Health } from './core-manager.ts';
 import { coreTranslator, format, loadStrings, safeLocale, type LoadedStrings, type Strings } from './i18n.ts';
 import type { CheckGroupsAnswer, CheckStatus, DocumentProblem, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from './protocol.ts';
 import { documentState, folderOfLaunch, localFolders, problemOf } from './documents.ts';
-import { installRelay, writeInstruction, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState, type RelayInstall } from './relay-setup.ts';
+import { RelayKeeper } from './relay-keeper.ts';
+import { writeInstruction, RELAY_CFG, RELAY_EXE, RELAY_PLATFORM, RELAY_SUPPORTED, readPluginState, relayConfig, writeIfChanged, writePluginState } from './relay-setup.ts';
 import { applyForm, approvedOrigins, formOf, readRaw, readSettings, remoteOrigin, validate, writeSettings } from './settings-form.ts';
 import { tokenState } from './panel/token-view.ts';
-import { copyToClipboard, diagnosticsText, findClaude, relayVersion, scanServers, type FoundClaude } from './support.ts';
+import { copyToClipboard, diagnosticsText, findClaude, scanServers, type FoundClaude } from './support.ts';
 import { check as checkTranslation } from '../core/src/checks.ts';
 import { profileFor } from '../core/src/languages/index.ts';
 import { CheckJobs, groupRecords, suggestionText, type RecentRecord, type RecentSummary } from './check-job.ts';
@@ -39,18 +40,19 @@ const SERVER = fileURLToPath(new URL('../core/src/server.ts', import.meta.url));
 const PLUGIN_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SOURCE_INSTRUCTION = join(PLUGIN_ROOT, 'relay', 'instruction.md');
 /**
- * The relay that this plugin carries for this system: a release has the one built by GitHub
- * Actions in `relay/dist/`; a development folder may have one built on this PC in the ignored
- * `relay/dist-local/` (`relay/dist.py`), which then wins.
+ * The relay is no part of the plugin (plugin 0.10.0): `relay/release.json` names the one that the user
+ * downloads from this repository's GitHub release. A development folder may have one built on this PC
+ * in the ignored `relay/dist-local/` (`relay/dist.py`), which then wins.
  */
+const RELAY_PIN = join(PLUGIN_ROOT, 'relay', 'release.json');
 const RELAY_LOCAL = join(PLUGIN_ROOT, 'relay', 'dist-local', RELAY_PLATFORM, RELAY_EXE);
-const RELAY_SOURCE = existsSync(RELAY_LOCAL) ? RELAY_LOCAL : join(PLUGIN_ROOT, 'relay', 'dist', RELAY_PLATFORM, RELAY_EXE);
 const CHECK_MS = 30_000;
 /** The model of the translation check (DESIGN-translation-check.md section 6.2). */
 const CHECK_MODEL = 'sonnet';
 
 let timer: NodeJS.Timeout | undefined;
 let disposeChecks: (() => void) | undefined;
+let disposeRelay: (() => void) | undefined;
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === 'object' && v !== null && !Array.isArray(v);
 const sameFile = (a: string, b: string) => a.replace(/\//g, '\\').toLowerCase() === b.replace(/\//g, '\\').toLowerCase();
@@ -220,8 +222,27 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // The relay at its stable path, for Orca's Command setting (step 4). The relay is for Windows and macOS.
   const relayPath = join(binDir, RELAY_EXE);
-  let relayInstall: RelayInstall = { status: 'no-source', path: relayPath };
-  let relayCopyVersion: string | null = null;
+  const relay = new RelayKeeper({
+    binDir,
+    pinFile: RELAY_PIN,
+    localExe: RELAY_LOCAL,
+    platform: RELAY_PLATFORM,
+    log: (msg) => orca.log(msg),
+    onReplaced: () => {
+      // Chats that run now keep the old relay: the status bar and the panel say so.
+      try {
+        writePluginState(cfg.dataDir, { ...readPluginState(cfg.dataDir), relayUpdatedAt: Date.now() });
+      } catch (e) {
+        orca.log(`${(e as Error).message}`);
+      }
+    },
+    onChange: () => {
+      // The new relay may find another Claude.
+      claudeSeen = { at: 0, value: null };
+      void show();
+    },
+  });
+  disposeRelay = () => relay.dispose();
   const writeRelaySettings = () => {
     if (!RELAY_SUPPORTED) return;
     try {
@@ -233,32 +254,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   };
   /** What the instruction for Claude depends on. */
   const instructionOptions = () => ({ autoDocuments: readPluginState(cfg.dataDir).autoDocuments, language: cfg.language });
-  const setupRelay = async () => {
+  // The instruction and the settings do not depend on the relay: it may come later.
+  const setupRelay = () => {
     if (!RELAY_SUPPORTED) return;
-    relayInstall = installRelay({ sourceExe: RELAY_SOURCE, sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
-    if (relayInstall.status === 'installed') {
-      orca.log(`relay copied to ${relayInstall.path}`);
-      if (relayInstall.replaced) {
-        // Chats that run now keep the old relay: the status bar and the panel say so.
-        try {
-          writePluginState(cfg.dataDir, { ...readPluginState(cfg.dataDir), relayUpdatedAt: Date.now() });
-        } catch (e) {
-          orca.log(`${(e as Error).message}`);
-        }
-      }
+    try {
+      writeInstruction({ sourceInstruction: SOURCE_INSTRUCTION, binDir, ...instructionOptions() });
+    } catch (e) {
+      orca.log(`instruction: ${(e as Error).message}`);
     }
-    else if (relayInstall.status !== 'current') orca.log(`relay: ${relayInstall.status}${relayInstall.detail ? `: ${relayInstall.detail}` : ''}`);
     writeRelaySettings();
-    relayCopyVersion = await relayVersion(relayPath);
+    relay.start();
   };
 
   // What the relay would start as Claude Code, asked at most every 30 s (the panel polls).
   let claudeSeen: { at: number; value: FoundClaude | null } = { at: 0, value: null };
   const claudeFound = async () => {
-    if (Date.now() - claudeSeen.at > CHECK_MS) claudeSeen = { at: Date.now(), value: await findClaude(relayPath) };
+    if (Date.now() - claudeSeen.at > CHECK_MS) claudeSeen = { at: Date.now(), value: relay.trusted() ? await findClaude(relayPath) : null };
     return claudeSeen.value;
   };
-  await setupRelay();
+  setupRelay();
 
   // New Claude terminals start the real Claude instead of the relay, so Orca gives them its MCP
   // servers (`terminal-launch.ts`). The hook has 2 s: it uses the last answer of the relay and asks
@@ -366,6 +380,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // ---------------------------------------------------------------------------------------------
 
   const panelState = async (): Promise<PanelState> => {
+    const relayView = relay.view();
     const h = await health();
     if (h?.name === 'solomons-ring-core' && manager.state.kind === 'ready') manager.refresh(h);
     const raw = readRaw(cfg.settingsFile);
@@ -386,7 +401,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const seen = h?.relay;
     const state = manager.state;
     return {
-      versions: { plugin: PLUGIN_VERSION, core: h?.version ?? VERSION, relay: relayCopyVersion },
+      versions: { plugin: PLUGIN_VERSION, core: h?.version ?? VERSION, relay: relayView.version },
       core: state.kind === 'ready' ? { kind: 'ready', version: h?.version ?? state.health.version, ...(state.note ? { note: state.note } : {}) } : state.kind === 'failed' ? { kind: 'failed', reason: state.reason } : { kind: 'starting' },
       backend: b
         ? {
@@ -408,9 +423,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       apiKey: { set: Boolean(apiKey), origin: apiKey ? apiKeyOrigin : null, protection },
       relay: {
         path: asCommand(relayPath),
-        install: RELAY_SUPPORTED ? relayInstall.status : 'unsupported',
-        ...(relayInstall.detail ? { detail: relayInstall.detail } : {}),
-        version: relayCopyVersion,
+        ...relayView,
+        ...(RELAY_SUPPORTED ? {} : { install: 'unsupported' as const }),
         claude: RELAY_SUPPORTED ? await claudeFound() : null,
       },
       seen: {
@@ -583,8 +597,17 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return { state: await panelState(), problem };
   });
 
-  // Copies only the relay's path, as the Command setting needs it (review after step 4).
+  // Downloads the relay, or replaces the one at the path. It answers at once: the download can take
+  // longer than the panel waits, so the panel follows `relay.working`.
+  orca.panels.handle('sr.relayInstall', async (input) => {
+    if (RELAY_SUPPORTED) relay.install(isObject(input) && typeof input.replace === 'string' ? input.replace : undefined);
+    return panelState();
+  });
+
+  // Copies only the relay's path, as the Command setting needs it (review after step 4). Never a path
+  // without a relay that can run: with it, no Claude chat would start.
   orca.panels.handle('sr.copy', async () => {
+    if (!(await relay.ready())) return { ok: false, error: t('relay.missing.short') };
     try {
       await copyToClipboard(asCommand(relayPath));
       return { ok: true };
@@ -600,7 +623,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       pluginVersion: PLUGIN_VERSION,
       hostApi: `${orca.api.major}.${orca.api.minor}`,
       coreVersion: VERSION,
-      relayCopy: { path: relayPath, version: relayCopyVersion, install: relayInstall.status },
+      relayCopy: { path: relayPath, version: relay.view().version, install: relay.view().install },
       health: await health(),
       pluginState: readPluginState(cfg.dataDir),
       settingsFile: cfg.settingsFile,
@@ -670,6 +693,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       return r.status === 0 ? 'no-core' : 'records-expired';
     },
     run: async ({ system, prompt, schema, signal }) => {
+      if (!relay.trusted()) return { ok: false, reason: 'relay-missing' };
       const found = await findClaudeLaunch(relayPath, signal);
       if (!found.ok) return { ok: false, reason: found.reason };
       const r = await runCheck({ launch: found.launch, model: CHECK_MODEL, system, prompt, schema, timeoutMs: 120_000, signal });
@@ -781,4 +805,6 @@ export function deactivate(): void {
   clearInterval(timer);
   // A running translation check stops with its Claude process.
   disposeChecks?.();
+  // A download of the relay stops too; the relay at the path stays as it is.
+  disposeRelay?.();
 }

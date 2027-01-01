@@ -48,8 +48,9 @@ Open the right sidebar (click the status bar item **Solomon's Ring**) and the ta
 
 1. **Translator settings**: choose your language and the translator. **Find local servers** looks for Ollama, LM Studio, llama.cpp and vLLM on their usual ports. For a cloud service, enter its OpenAI-compatible address (with `/v1`) and the model, and store the API key. **Use the PLaMo API** fills in the address and the translation model of Preferred Networks (see Privacy for its plans). Save.
 2. **Test the translation** under check 2.
-3. **Orca's Command setting**: the panel shows the path of the relay (`%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`, on macOS `~/.local/share/solomons-ring/bin/solomons-ring-relay`) with a copy button and the steps in Orca's own words: Settings › Agents › Claude › Command.
-4. Start a new chat. Check 4 shows that a chat ran through the relay.
+3. **Download the relay** (tab "Status"): a small program (about 1 MB) that Orca starts in place of Claude Code. The plugin downloads it from this repository's GitHub releases only when you press the button, and installs it only when its checksum is the one that the plugin names. A relay that is already installed stays.
+4. **Orca's Command setting**: the panel shows the path of the relay (`%LOCALAPPDATA%\solomons-ring\bin\solomons-ring-relay.exe`, on macOS `~/.local/share/solomons-ring/bin/solomons-ring-relay`) with a copy button and the steps in Orca's own words: Settings › Agents › Claude › Command.
+5. Start a new chat. The last check on the tab "Status" shows that a chat ran through the relay.
 
 ## Use
 
@@ -68,6 +69,7 @@ On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/sol
 - **Your translator** receives the text of Claude's replies and of each document that `translate_document` translates, also when Claude calls the tool without a request from you. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
 - **The PLaMo API** (its pages, read on 2026-12-30): the model `plamo-3.0-translate-trial` is free until January 31, 2027, and its input is not used for training, also on the Free plan. The model `plamo-3.0-translate` is charged by plan, and on the Free plan its input is stored and used for training.
 - **API keys** stay in Orca's encrypted secrets, never in a file.
+- **GitHub** receives a request when you press the button that downloads or updates the relay; it then sees the IP address of your PC. The plugin sends no account and no other data with it.
 - **Project dictionaries** (`.solomons-ring/glossary.txt` in a project) are used only for folders listed in `trustedProjects` in the settings, because their lines go into the translator's prompt.
 - **Your own dictionary** (`%LOCALAPPDATA%\solomons-ring\glossary.<language>.txt`, for example `glossary.ja.txt`) is used in every chat; put the names of your own tools and projects there, one per line (`MyTool = MyTool` keeps a name unchanged). Its lines also go into the translator's prompt.
 - **Diagnostics** (for a bug report: Manage › If something does not work, then "Report a problem on GitHub") hold versions, the known settings without secrets, and recent events; never conversation text, and your user folder is shown as `%USERPROFILE%`.
@@ -86,7 +88,7 @@ On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/sol
 
 ## Check the relay program
 
-The relay (`relay/dist/win32-x64/solomons-ring-relay.exe`, on macOS `relay/dist/darwin-arm64/solomons-ring-relay`) is built by this repository's GitHub Actions workflow `relay-build`, never on a personal PC. With the GitHub command line you can check that a file came from that workflow:
+The relay is built by this repository's GitHub Actions workflow `relay-build`, never on a personal PC, and published as a [GitHub release](https://github.com/David-Babracot/solomons-ring/releases). `relay/release.json` names the size and the SHA-256 of the programs. With the GitHub command line you can check that the installed file (or a downloaded one) came from that workflow:
 
 ```
 gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-ring
@@ -94,6 +96,6 @@ gh attestation verify solomons-ring-relay.exe --repo David-Babracot/solomons-rin
 
 ## License
 
-MIT (`LICENSE`). The plugin includes no translation model. Each model has its own license; for example, PLaMo 3 Translate uses the PLaMo community license, which limits commercial use above a certain revenue.
+MIT (`LICENSE`); the parts that are linked into the relay: `relay/THIRD-PARTY.txt`. The plugin includes no translation model. Each model has its own license; for example, PLaMo 3 Translate uses the PLaMo community license, which limits commercial use above a certain revenue.
 
 For developers: `docs/DEVELOPMENT.md`.
