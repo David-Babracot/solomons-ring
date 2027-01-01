@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "solomons-ring",
   "name": "Solomon's Ring",
-  "version": "0.8.1",
+  "version": "0.9.0",
   "description": "Read the English replies of coding agents in your own language, translated on your PC.",
   "icon": "assets/icon-256.png",
   "engines": {

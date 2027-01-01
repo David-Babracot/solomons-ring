@@ -24,7 +24,7 @@ If the translator cannot work, nothing breaks: a chat that starts while the serv
 - Claude Code: the native installer or an npm install.
 - A translator. On a PC without a strong GPU: a cloud service with an OpenAI-compatible API (for Japanese: the PLaMo API), or a small local model on the CPU.
 
-Tested so far: an NVIDIA GPU with PLaMo 3 Translate (Japanese) and Ollama with small models. **A PC without an NVIDIA GPU is not tested yet.** Japanese has its own tested rules; other languages use a generic profile.
+Tested so far: a Windows PC with an NVIDIA GPU (PLaMo 3 Translate into Japanese, and Ollama with small models), and a Mac with Apple silicon (the PLaMo API into Japanese). **A Windows PC without an NVIDIA GPU is not tested yet.** Japanese has its own tested rules; other languages use a generic profile.
 
 ## Install
 
