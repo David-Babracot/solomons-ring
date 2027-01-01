@@ -1,12 +1,18 @@
-# Solomon's Ring
+<div align="center">
 
 <img src="assets/icon-256.png" width="128" height="128" alt="Logo of Solomon's Ring">
+
+# Solomon's Ring
+
+English | [日本語](README.ja.md)
+
+</div>
+
+---
 
 Read the English replies of Claude Code in your own language, inside [Orca](https://orca.dev), translated by a translator that you choose. Claude keeps working in English, so the translation adds no tokens to your conversation.
 
 An Orca plugin for Windows and macOS. License: MIT.
-
-Japanese: [README.ja.md](README.ja.md)
 
 ## How it works
 
