@@ -119,7 +119,7 @@
   "settings.scan.none": "よく使われるポートで応答したサーバーはありませんでした。",
   "settings.scan.use": "{name} を使う",
   "settings.plamo.use": "PLaMo API を使う",
-  "settings.plamo.note": "Preferred Networks で API キーを発行し、下の欄に保存してください。plamo-3.0-translate-trial は 2027年1月31日まで無料で、Free プランでも入力は学習に使われません。plamo-3.0-translate はプランに応じた料金がかかり、Free プランでは入力が保存され、学習に使われます。",
+  "settings.plamo.note": "Preferred Networks で API キーを発行し、下の欄に保存してください。plamo-3.0-translate-trial は 2027 年 1 月 31 日までどのプランでも無料で、入力データは学習に使用されません。plamo-3.0-translate には有料の Standard プランが必要で、こちらも入力データは学習に使用されません。Free プランではこのモデルを利用できません。",
   "settings.baseUrl": "サーバーのアドレス（末尾は /v1）",
   "settings.baseUrl.examples": "例: Ollama http://127.0.0.1:11434/v1 · LM Studio http://127.0.0.1:1234/v1 · llama.cpp http://127.0.0.1:8080/v1 · クラウドのサービス: その OpenAI 互換 API の https のアドレス。",
   "settings.model": "モデル名",

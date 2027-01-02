@@ -28,9 +28,13 @@ If the translator cannot work, nothing breaks: a chat that starts while the serv
 - Windows 10 or 11, x64; or macOS on Apple silicon.
 - Orca 1.4.290 or newer.
 - Claude Code: the native installer or an npm install.
-- A translator. On a PC without a strong GPU: a cloud service with an OpenAI-compatible API (for Japanese: the PLaMo API), or a small local model on the CPU.
+- A translator. For Japanese, there are two ways to use PLaMo:
+  - **On your PC**, with a strong NVIDIA GPU: PLaMo 3 Translate, for example the 31B model. The text stays on your PC, and there is no API fee.
+  - **Through the PLaMo API**, on a PC without a strong GPU. See Privacy for the plans and the end of the free trial.
 
-Tested so far: a Windows PC with an NVIDIA GPU (PLaMo 3 Translate into Japanese, and Ollama with small models), and a Mac with Apple silicon (the PLaMo API into Japanese). **A Windows PC without an NVIDIA GPU is not tested yet.** The download of the relay from the panel was tried on a Mac and on a Windows test machine of GitHub, **but not yet on a real Windows PC**. Japanese has its own tested rules; other languages use a generic profile.
+  You can also use another cloud service with an OpenAI-compatible API, or a small local model on the CPU.
+
+Tested so far: a Windows PC with an NVIDIA GPU (PLaMo 3 Translate 31B on the PC into Japanese, and Ollama with small models), and a Mac with Apple silicon (the free trial model of the PLaMo API into Japanese). **A Windows PC without an NVIDIA GPU is not tested yet.** The download of the relay from the panel was tried on a Mac and on a Windows test machine of GitHub, **but not yet on a real Windows PC**. Japanese has its own tested rules; other languages use a generic profile.
 
 ## Install
 
@@ -67,7 +71,7 @@ On macOS, the folder `%LOCALAPPDATA%\solomons-ring` below is `~/.local/share/sol
 
 - **On your PC**: the translation service, its cache of translations with their English text (`%LOCALAPPDATA%\solomons-ring\core.sqlite`) and its logs (events and numbers, never conversation text). **Clear the stored translations** removes the cached text from the disk.
 - **Your translator** receives the text of Claude's replies and of each document that `translate_document` translates, also when Claude calls the tool without a request from you. A server outside your PC is used only after you agreed in the panel; the service enforces that consent for each server address, never follows redirects, and sends an API key only over https and only to the server that it was stored for.
-- **The PLaMo API** (its pages, read on 2026-12-30): the model `plamo-3.0-translate-trial` is free until January 31, 2027, and its input is not used for training, also on the Free plan. The model `plamo-3.0-translate` is charged by plan, and on the Free plan its input is stored and used for training.
+- **The PLaMo API** (its pages, read on 2027-01-02): the model `plamo-3.0-translate-trial` is free on every plan until January 31, 2027, and its input is not used for training. The model `plamo-3.0-translate` needs the paid Standard plan; its input is not used for training. The Free plan does not offer this model.
 - **API keys** stay in Orca's encrypted secrets, never in a file.
 - **GitHub** receives a request when you press the button that downloads or updates the relay; it then sees the IP address of your PC. The plugin sends no account and no other data with it.
 - **Project dictionaries** (`.solomons-ring/glossary.txt` in a project) are used only for folders listed in `trustedProjects` in the settings, because their lines go into the translator's prompt.

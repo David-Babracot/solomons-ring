@@ -119,7 +119,7 @@
   "settings.scan.none": "No server answered on the usual ports.",
   "settings.scan.use": "Use {name}",
   "settings.plamo.use": "Use the PLaMo API",
-  "settings.plamo.note": "Get an API key from Preferred Networks and store it below. The model plamo-3.0-translate-trial is free until January 31, 2027, and its input is not used for training, also on the Free plan. The model plamo-3.0-translate is charged by plan, and on the Free plan its input is stored and used for training.",
+  "settings.plamo.note": "Get an API key from Preferred Networks and store it below. The model plamo-3.0-translate-trial is free on every plan until January 31, 2027, and its input is not used for training. The model plamo-3.0-translate needs the paid Standard plan; its input is not used for training. The Free plan does not offer this model.",
   "settings.baseUrl": "Server address (ends with /v1)",
   "settings.baseUrl.examples": "Examples: Ollama http://127.0.0.1:11434/v1 · LM Studio http://127.0.0.1:1234/v1 · llama.cpp http://127.0.0.1:8080/v1 · a cloud service: the https address of its OpenAI-compatible API.",
   "settings.model": "Model name",
