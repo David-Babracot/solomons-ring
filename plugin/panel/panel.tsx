@@ -47,6 +47,7 @@ import {
 import type { CheckFinding, DocumentAnswer, PanelState, SaveAnswer, SettingsForm, StringsAnswer, TestAnswer } from '../protocol.ts';
 import { CheckFollower, EMPTY_VIEW, type CheckView } from './check-view.ts';
 import { orcaLabels } from './orca-labels.ts';
+import { PLAMO_BASE_URL, plamoApi } from './plamo-api.ts';
 import { PERIODS, tokenRows, type Period } from './token-view.ts';
 
 type Found = { name: string; baseUrl: string; models: string[] };
@@ -592,9 +593,6 @@ function originOfUrl(url: string): string | null {
   }
 }
 
-/** The PLaMo API with its trial translation model (free until 2027-01-31, input not used for training). */
-const PLAMO_API = { baseUrl: 'https://api.platform.preferredai.jp/v1', model: 'plamo-3.0-translate-trial', extraBody: '' };
-
 function TranslatorTab({ s }: { s: PanelState }) {
   const f = read(draft) ?? s.form;
   const edit = (change: Partial<SettingsForm>) => {
@@ -683,11 +681,11 @@ function TranslatorTab({ s }: { s: PanelState }) {
                     </Button>
                   ))
                 : null}
-              <Button size="sm" variant="outline" disabled={read(busy) !== null} onPress={() => edit(PLAMO_API)}>
+              <Button size="sm" variant="outline" disabled={read(busy) !== null} onPress={() => edit(plamoApi(Date.now()))}>
                 {t('settings.plamo.use')}
               </Button>
             </Row>
-            {f.baseUrl.trim() === PLAMO_API.baseUrl ? <Text size="sm" muted>{t('settings.plamo.note')}</Text> : null}
+            {f.baseUrl.trim() === PLAMO_BASE_URL ? <Text size="sm" muted>{t('settings.plamo.note')}</Text> : null}
             {found && found.length === 0 ? <Text size="sm" muted>{t('settings.scan.none')}</Text> : null}
             <Input label={t('settings.baseUrl')} value={f.baseUrl} placeholder="http://127.0.0.1:11434/v1" onChange={(v) => edit({ baseUrl: v })} />
             <Text size="xs" muted>{t('settings.baseUrl.examples')}</Text>
