@@ -281,7 +281,7 @@ export class Engine {
         const p = piece.src;
         const key = this.key(piece);
         const meta = metaOf(s.form, req.kind ?? 'chat', piece.entries, piece.before);
-        const hit = persist ? this.store.get(key, p, meta) : undefined;
+        const hit = persist ? this.store.get(key, p, meta, this.lang.englishNumbers) : undefined;
         if (hit) {
           entry.r = { out: hit.out, cached: true, failed: false };
           return Promise.resolve<PieceResult>(entry.r);
@@ -407,7 +407,7 @@ export class Engine {
           continue;
         }
         const meta = metaOf(s.form, 'chat', piece.entries, piece.before);
-        if (this.store.get(key, p, meta)) {
+        if (this.store.get(key, p, meta, this.lang.englishNumbers)) {
           result.known++;
           continue;
         }
@@ -548,7 +548,7 @@ export class Engine {
     }, onFirst);
     if (r.hard.length === 0) {
       if (!persist) return { out: r.out, cached: false, failed: false };
-      this.store.put(key, r.out, r.soft, p.src, { ...meta, core: VERSION });
+      this.store.put(key, r.out, r.soft, p.src, { ...meta, core: VERSION, ...(numbersMissing(r).length ? { numbersTried: true } : {}) });
       try {
         this.onStored?.(key, p.context);
       } catch (e) {

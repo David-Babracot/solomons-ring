@@ -33,6 +33,8 @@ export interface TranslationMeta {
   before?: string;
   /** The core that made the translation; missing in an older row that a hit filled. */
   core?: string;
+  /** Made by a core that has the second try for missing numbers (core 0.22.1). */
+  numbersTried?: boolean;
 }
 
 export interface RequestStats {
@@ -149,12 +151,17 @@ export class Store {
    * A hit also fills `src` and `meta` of a row that an older core wrote. This is exact: the key is
    * a hash of the English text, the form, the context and the entries. The version of the core
    * that made the row is unknown, so `meta` must not name one here.
+   *
+   * `numbers`: a row that lacks a number of the English text counts only when its core had the
+   * second try for it (core 0.22.1). Seen on 2027-01-02: "5.3 seconds" stayed 「6.3秒」, because the
+   * row was older than the second try.
    */
-  get(key: string, src?: string, meta?: Omit<TranslationMeta, 'core'>): { out: string; soft: string[] } | undefined {
-    const row = this.db.prepare('SELECT out, soft FROM translation WHERE key = ?').get(key) as
-      | { out: string; soft: string }
+  get(key: string, src?: string, meta?: Omit<TranslationMeta, 'core'>, numbers = false): { out: string; soft: string[] } | undefined {
+    const row = this.db.prepare('SELECT out, soft, meta FROM translation WHERE key = ?').get(key) as
+      | { out: string; soft: string; meta: string | null }
       | undefined;
     if (!row) return undefined;
+    if (numbers && (JSON.parse(row.soft) as string[]).some((s) => s.startsWith('number: ')) && !(JSON.parse(row.meta ?? '{}') as TranslationMeta).numbersTried) return undefined;
     this.db
       .prepare('UPDATE translation SET used = ?, hits = hits + 1, src = COALESCE(src, ?), meta = COALESCE(meta, ?) WHERE key = ?')
       .run(Date.now(), src ?? null, meta ? JSON.stringify(meta) : null, key);

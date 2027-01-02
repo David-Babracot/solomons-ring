@@ -345,3 +345,22 @@ test('long documents: a call answers in time, the next call gets the result, one
   assert.deepEqual([f.isError, f.content[0].text], [true, 'the core stopped']);
   assert.equal((await callTool('translate_document', { path: a }, patient)).isError, false);
 });
+
+// Core 0.22.1: on 2027-01-02 a document still said 「6.3秒」, because its stored row was older than the second try.
+test('numbers: a stored translation of an older core without a number is made again, once', async () => {
+  const src = 'It took 5.3 seconds.';
+  const store = new Store(':memory:');
+  const first = new Engine(config(), store, fake(() => '6.3秒。'), () => {});
+  await first.translate({ text: src });
+  // The same row as a core before the second try wrote it: no note in `meta`.
+  const db = (store as unknown as { db: DatabaseSync }).db;
+  db.exec("UPDATE translation SET meta = json_remove(meta, '$.numbersTried')");
+  let calls = 0;
+  const e = new Engine(config(), store, fake((r) => (calls++, r.text.includes('`5.3`') ? '`5.3`秒。' : '6.3秒。')), () => {});
+  for (let i = 0; i < 2; i++) assert.deepEqual([(await e.translate({ text: src })).text, calls], ['5.3秒。', 2]);
+  // A translator that never gives the number is asked once, not at each request.
+  let n = 0;
+  const never = new Engine(config(), new Store(':memory:'), fake(() => (n++, '6.3秒。')), () => {});
+  for (let i = 0; i < 3; i++) assert.equal((await never.translate({ text: src })).text, '6.3秒。');
+  assert.equal(n, 2);
+});
