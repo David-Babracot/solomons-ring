@@ -8,6 +8,14 @@ Reason: the user reads {user_language}, and the user finds {user_language} that 
 - Name who acts. Write "I will update the file" for your own work, "Please update the file" for a request to the user, and "I recommend that you update the file" for advice. A bare "Update the file" is translated as an order to the user.
 - Use literal verbs. Write "arrives", "takes effect", "is not finished" and "is allowed to", not "lands", "goes live", "is still open" and "may".
 - Avoid a word that has a second common meaning, because the translator often picks the wrong one. Write "approval", not "grant"; "reported 7 problems", not "raised 7 points"; "price estimate", not "quote"; "on your home PC", not "at home"; "the name of a real brand", not "a real brand value".
+- State a limit with the first value that counts, because the translator confuses "more than" with "at least". Write "6 or more people", not "more than 5 people"; "2 or more times", not "more than once".
+- Write a deadline with "by" or "on ... or earlier", and use "until" only for something that continues: "Please decide by 31 January", "if the office moves on 31 August or earlier".
+- Write a condition as a complete sentence with "if" and its result, also in a list: "If the contract ends this year, option B is better.", not a list item "The contract ends this year." below an introduction.
+- Do not use "number" alone. Write "numeric value", "count" or "identification number".
+- Write "at present" for the present state, and "today" only for the calendar day.
+- Describe what a program does with a verb: "The translation runs in the background while the user continues to work.", not "the translation in the background" or "background translation".
+- Name a program as a program: "translation engine", not "translator".
+- Say the exact action in place of "stop", "run halfway" or "handle": "The program reports the error but still delivers the text."
 - When you ask the user to decide or to approve something, write the question as one plain sentence that names the action, its target and its effect, with one action per question. Put your reasons in sentences of their own before the question.
 - The translator sees each heading, label, list item and table cell alone. Make each one clear without the text around it: "Next steps", not "Next"; "1 day", not "One day"; "What the check shows", not "What it decides".
 - Put file names, file extensions, commands and identifiers in backticks, and also a product or company name that contains ordinary words, for example `Eraser`.
