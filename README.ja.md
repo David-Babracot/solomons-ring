@@ -30,7 +30,7 @@ Windows・macOS 対応の Orca プラグインです。ライセンス：MIT。
 - Claude Code（ネイティブインストーラー版、または npm 版）
 - 翻訳エンジン（高性能な GPU がない PC では、OpenAI 互換 API を持つクラウドサービス〔日本語なら PLaMo API など〕、または CPU で動く小規模ローカルモデルを利用できます）
 
-**動作確認済みの環境**：NVIDIA GPU 搭載の Windows PC（PLaMo 3 Translate による日本語翻訳、および小規模モデルを用いた Ollama）、Apple シリコン搭載の Mac（PLaMo API による日本語翻訳）。**NVIDIA GPU 非搭載の Windows PC は未検証です。** 日本語には専用の検証済みルールがあり、その他の言語では汎用プロファイルが使われます。
+**動作確認済みの環境**：NVIDIA GPU 搭載の Windows PC（PLaMo 3 Translate による日本語翻訳、および小規模モデルを用いた Ollama）、Apple シリコン搭載の Mac（PLaMo API による日本語翻訳）。**NVIDIA GPU 非搭載の Windows PC は未検証です。** パネルからの中継プログラムのダウンロードは、Mac と GitHub の Windows テスト機で試しましたが、**実際の Windows PC ではまだ試していません**。 日本語には専用の検証済みルールがあり、その他の言語では汎用プロファイルが使われます。
 
 ## インストール
 
