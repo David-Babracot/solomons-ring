@@ -2,11 +2,37 @@
   "manifestVersion": 2,
   "id": "solomons-ring",
   "name": "Solomon's Ring",
-  "version": "0.10.1",
+  "version": "0.10.2",
   "license": "MIT",
   "repository": "https://github.com/David-Babracot/solomons-ring",
-  "description": "Read the English replies of coding agents in your own language, translated on your PC.",
+  "description": "Read Claude Code's replies in your own language while Claude keeps working in English. Translates chats, question cards and Markdown documents with a translator that you choose: a local model such as PLaMo or one in Ollama, or a cloud API.",
   "icon": "assets/icon-256.png",
+  "cover": {
+    "path": "assets/listing/cover.png",
+    "alt": "Solomon's Ring: an English reply of Claude about a failed test, and beside it the same reply in Japanese with the code names unchanged"
+  },
+  "screenshots": [
+    {
+      "path": "assets/listing/chat.png",
+      "alt": "Example of a chat: a request in Japanese, the reply in Japanese, and the English original opened below it",
+      "caption": "Example: the translated reply, with the English original below it"
+    },
+    {
+      "path": "assets/listing/status.png",
+      "alt": "The Status tab of the panel in English and in Japanese, with three switches and four green checks",
+      "caption": "The panel shows whether each part works"
+    },
+    {
+      "path": "assets/listing/translator.png",
+      "alt": "The Translator tab of the panel with the language, the kind of translator, the server address and the model name",
+      "caption": "Choose a model on your PC or a cloud service"
+    },
+    {
+      "path": "assets/listing/document.png",
+      "alt": "Example of a document: a release plan in English, and beside it the Japanese copy with the same headings, list and table",
+      "caption": "Example: a Markdown document and its translated copy"
+    }
+  ],
   "engines": {
     "orca": ">=1.4.290"
   },
